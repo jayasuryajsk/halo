@@ -242,6 +242,10 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     is_cuda = device.type == "cuda"
+    if is_cuda:
+        import os
+        maj, mn = torch.cuda.get_device_capability(0)
+        os.environ["TORCH_CUDA_ARCH_LIST"] = f"{maj}.{mn}"
 
     ref_file = tmpdir / "ref_mod.py"
     ref_file.write_text(cfg["reference_code"], encoding="utf-8")
