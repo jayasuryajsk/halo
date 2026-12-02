@@ -52,6 +52,14 @@ def _load_model_and_tokenizer(model_path: str, lora_adapter: str | None = None):
         model = model.merge_and_unload()
 
     model.eval()
+    if torch.cuda.is_available():
+        try:
+            from halo.trainers.fuse.adapters.inkling2_loop import _install_grouped_mm_experts
+
+            if _install_grouped_mm_experts(torch.device("cuda:0")):
+                print("[eval] Enabled fused grouped_mm MoE experts for fast generation", flush=True)
+        except Exception as exc:
+            print(f"[eval] grouped_mm MoE patch skipped: {exc}", flush=True)
     return model, tokenizer
 
 
