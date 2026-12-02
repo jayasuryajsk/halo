@@ -1116,4 +1116,243 @@ def reference_fn(S):
     return F.cross_entropy(S.float() / 0.07, targets)
 """,
     ),
+    # --- Hard MoE, Quantization & Multi-Pass Ops (12 extra high-signal disjoint training ops) ---
+    _tp(
+        "tr_hard_01_moe_gather_k4",
+        "moe_epilogues",
+        "MoE Permuted Token Gather (K=4)",
+        "Gather rows from hidden [4096, 1536] bf16 using permuted token indices perm [4096*4] where token_id = perm // 4.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((4096, 1536), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randperm(4096 * 4, device=device, generator=g),
+    )
+def reference_fn(x, perm):
+    return x.index_select(0, perm // 4)
+""",
+    ),
+    _tp(
+        "tr_hard_02_moe_combine_k4_inv",
+        "moe_epilogues",
+        "MoE FP32-Accumulated Weighted Combine (K=4)",
+        "Given y [2048*4, 1536] bf16, inv_perm [2048, 4], weights w [2048, 4] fp32, compute sum_k w[n,k]*y[inv_perm[n,k]] -> bf16.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    N, K, H = 2048, 4, 1536
+    return (
+        torch.randn((N * K, H), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randperm(N * K, device=device, generator=g).view(N, K),
+        torch.softmax(torch.randn((N, K), device=device, dtype=torch.float32, generator=g), dim=-1),
+    )
+def reference_fn(y, inv_perm, w):
+    N, K = inv_perm.shape
+    g = y[inv_perm.reshape(-1)].view(N, K, -1).float()
+    return (g * w.unsqueeze(-1)).sum(dim=1).to(y.dtype)
+""",
+    ),
+    _tp(
+        "tr_hard_03_block_attn_res_k4",
+        "moe_epilogues",
+        "Block Attention Residual (K=4 Blocks)",
+        "Given V [4, 2048, 1536] bf16 and query q [1536] fp32, compute softmax_k(RMSNorm(V[k]).q) weighted sum over k.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((4, 2048, 1536), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randn((1536,), device=device, dtype=torch.float32, generator=g),
+    )
+def reference_fn(V, q):
+    Vf = V.float()
+    Vn = Vf * torch.rsqrt(Vf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    w = torch.softmax(torch.einsum('knd,d->kn', Vn, q), dim=0)
+    return (Vf * w.unsqueeze(-1)).sum(dim=0).to(V.dtype)
+""",
+    ),
+    _tp(
+        "tr_hard_04_multi_query_res_m2",
+        "moe_epilogues",
+        "Multi-Query Attention Residual (K=4, M=2)",
+        "Given V [4, 2048, 1024] bf16 and Q [2, 1024] fp32, compute M=2 attention-weighted block mixtures -> [2048, 2, 1024] bf16.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((4, 2048, 1024), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randn((2, 1024), device=device, dtype=torch.float32, generator=g),
+    )
+def reference_fn(V, Q):
+    Vf = V.float()
+    Vn = Vf * torch.rsqrt(Vf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    w = torch.softmax(torch.einsum('knd,md->mkn', Vn, Q), dim=1)
+    return torch.einsum('mkn,knd->nmd', w, Vf).to(V.dtype)
+""",
+    ),
+    _tp(
+        "tr_hard_05_sigmoid_top4_bias_router",
+        "moe_epilogues",
+        "Sigmoid + Bias Top-4 Router (64 Experts)",
+        "s=sigmoid(logits [8192,64]), pick top-4 by (s+bias), gather s, normalize by sum -> (vals fp32, idx int64).",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((8192, 64), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randn((64,), device=device, dtype=torch.float32, generator=g) * 0.1,
+    )
+def reference_fn(logits, bias):
+    s = torch.sigmoid(logits.float())
+    _, idx = torch.topk(s + bias.unsqueeze(0), k=4, dim=-1)
+    v = torch.gather(s, -1, idx)
+    return (v / (v.sum(dim=-1, keepdim=True) + 1e-8)).to(torch.float32), idx.to(torch.int64)
+""",
+    ),
+    _tp(
+        "tr_hard_06_uint8_nibble_unpack_g32",
+        "quantization",
+        "Packed UINT8 Dual-INT4 Unpack + Group-32 Scale",
+        "Unpack low/high 4-bit nibbles from packed [2048, 1024] uint8, subtract 8, multiply by group-32 scale [2048, 64] -> bf16.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randint(0, 256, (2048, 1024), device=device, dtype=torch.uint8, generator=g),
+        torch.rand((2048, 64), device=device, dtype=torch.float32, generator=g) * 0.1 + 1e-3,
+    )
+def reference_fn(packed, scale):
+    M, hN = packed.shape
+    lo = (packed & 0x0F).to(torch.float32) - 8.0
+    hi = ((packed >> 4) & 0x0F).to(torch.float32) - 8.0
+    u = torch.stack([lo, hi], dim=-1).view(M, hN * 2)
+    return (u.view(M, -1, 32) * scale.unsqueeze(-1)).view(M, hN * 2).to(torch.bfloat16)
+""",
+    ),
+    _tp(
+        "tr_hard_07_lut16_group_dequant",
+        "quantization",
+        "4-Bit 16-Entry LUT Dequantize + Bias",
+        "Index 16-entry fp32 LUT with low/high nibbles of packed [2048, 1024] uint8, multiply by scale [2048, 1], add bias [2048] -> bf16.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randint(0, 256, (2048, 1024), device=device, dtype=torch.uint8, generator=g),
+        torch.linspace(-1.0, 1.0, 16, device=device, dtype=torch.float32),
+        torch.rand((2048, 1), device=device, dtype=torch.float32, generator=g) * 0.5 + 0.05,
+        torch.randn((2048,), device=device, dtype=torch.bfloat16, generator=g) * 0.1,
+    )
+def reference_fn(packed, lut, scale, bias):
+    M, hN = packed.shape
+    lo = lut[(packed & 0x0F).long()]
+    hi = lut[((packed >> 4) & 0x0F).long()]
+    out = torch.stack([lo, hi], dim=-1).view(M, hN * 2) * scale + bias.float().unsqueeze(0)
+    return out.to(torch.bfloat16)
+""",
+    ),
+    _tp(
+        "tr_hard_08_block64_fp8_quant",
+        "quantization",
+        "64x64 Blockwise FP8 E4M3 Quantization",
+        "Quantize [2048, 2048] bf16 to float8_e4m3fn with 64x64 block scales [32, 32] bf16.",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (torch.randn((2048, 2048), device=device, dtype=torch.bfloat16, generator=g),)
+def reference_fn(x):
+    xb = x.float().view(32, 64, 32, 64)
+    s = (xb.abs().amax(dim=(1, 3)) / 448.0).clamp_min(1e-12)
+    c = (xb / s[:, None, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(2048, 2048)
+    return c, s.to(torch.bfloat16)
+""",
+        rtol=5e-2,
+        atol=5e-2,
+    ),
+    _tp(
+        "tr_hard_09_channel_smooth_fp8",
+        "quantization",
+        "SmoothQuant Channel Scale + Per-Row FP8 E4M3 Quant",
+        "Scale x [4096, 2048] bf16 by smooth [2048] fp32, then per-row FP8 E4M3 quantize -> (codes, scale).",
+        """
+import torch
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((4096, 2048), device=device, dtype=torch.bfloat16, generator=g),
+        torch.rand((2048,), device=device, dtype=torch.float32, generator=g) + 0.5,
+    )
+def reference_fn(x, smooth):
+    xs = x.float() * smooth.unsqueeze(0)
+    s = (xs.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-12)
+    c = (xs / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return c, s
+""",
+        rtol=5e-2,
+        atol=5e-2,
+    ),
+    _tp(
+        "tr_hard_10_softcapped_geglu",
+        "norms_activations",
+        "Softcapped GEGLU Activation (cap=8.0)",
+        "Compute gelu(8*tanh(a/8), tanh) * (8*tanh(b/8)) on [4096, 3072] bf16.",
+        """
+import torch, torch.nn.functional as F
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((4096, 3072), device=device, dtype=torch.bfloat16, generator=g) * 3.0,
+        torch.randn((4096, 3072), device=device, dtype=torch.bfloat16, generator=g) * 3.0,
+    )
+def reference_fn(a, b):
+    ga = 8.0 * torch.tanh(a.float() / 8.0)
+    gb = 8.0 * torch.tanh(b.float() / 8.0)
+    return (F.gelu(ga, approximate='tanh') * gb).to(a.dtype)
+""",
+    ),
+    _tp(
+        "tr_hard_11_vocab_ce_chunk",
+        "optim_losses",
+        "Large-Vocab Cross-Entropy (V=16384, ignore=-100)",
+        "Compute mean cross-entropy over logits [1024, 16384] bf16 and targets [1024] with ignore_index=-100.",
+        """
+import torch, torch.nn.functional as F
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    logits = torch.randn((1024, 16384), device=device, dtype=torch.bfloat16, generator=g)
+    targets = torch.randint(0, 16384, (1024,), device=device, dtype=torch.int64, generator=g)
+    targets[::12] = -100
+    return (logits, targets)
+def reference_fn(logits, targets):
+    return F.cross_entropy(logits.float(), targets, ignore_index=-100)
+""",
+    ),
+    _tp(
+        "tr_hard_12_groupnorm16_gelu",
+        "norms_activations",
+        "GroupNorm (16 Groups) + Tanh-GELU",
+        "Apply GroupNorm (16 groups, eps=1e-5, affine w/b) to [16, 256, 256] bf16 followed by tanh GELU.",
+        """
+import torch, torch.nn.functional as F
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    return (
+        torch.randn((16, 256, 256), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randn((256,), device=device, dtype=torch.bfloat16, generator=g),
+        torch.randn((256,), device=device, dtype=torch.bfloat16, generator=g),
+    )
+def reference_fn(x, w, b):
+    y = F.group_norm(x.float(), 16, w.float(), b.float(), eps=1e-5)
+    return F.gelu(y, approximate='tanh').to(x.dtype)
+""",
+    ),
 ]

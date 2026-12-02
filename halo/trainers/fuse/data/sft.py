@@ -101,7 +101,10 @@ def encode(record: dict[str, Any], tokenizer, *, supervise: str = "last",
            add_eos: bool = True) -> Example | None:
     """Tokenise one record; ``None`` if nothing is left to supervise."""
     template_kwargs = template_kwargs or {}
-    if "messages" in record:
+    if "input_ids" in record and "labels" in record:
+        ids = [int(x) for x in record["input_ids"]]
+        labels = [int(x) for x in record["labels"]]
+    elif "messages" in record:
         text, spans = _assistant_spans(tokenizer, record["messages"], supervise, template_kwargs)
         ids, labels = _token_labels(tokenizer, text, spans)
     elif "prompt" in record and "completion" in record:
