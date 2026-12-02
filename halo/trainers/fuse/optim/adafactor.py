@@ -24,7 +24,7 @@ from typing import Any
 
 import torch
 
-from . import triton_kernels
+from . import rsi_kernels, triton_kernels
 
 PieceKey = tuple[Any, int]
 
@@ -104,6 +104,10 @@ class ShardedAdafactor:
         eps = self.eps
         if g.ndim >= 2:
             vr, vc = state["vr"], state["vc"]
+            if self._triton(g) and rsi_kernels.enabled() and vr.is_contiguous() and vc.is_contiguous():
+                gc = g.contiguous()
+                rsi_kernels.update_vr_vc_ema_(gc, vr, vc, beta2, eps)
+                return rsi_kernels.normalized_square_sum_rsi(gc, vr, vc, eps).double()
             for sl in self._slices(g):
                 g2 = g[sl].to(dtype=torch.float32, copy=True)
                 g2.square_().add_(eps)

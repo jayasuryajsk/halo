@@ -41,6 +41,11 @@ def _blocks(shape: torch.Size, scale_shape: torch.Size | tuple[int, ...]):
 def dequantize_blockwise(codes: torch.Tensor, scale_inv: torch.Tensor,
                          dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
     leading, srows, brows, scols, bcols = _blocks(codes.shape, scale_inv.shape)
+    if dtype == torch.bfloat16 and codes.is_cuda and scale_inv.is_cuda:
+        from ..optim import rsi_kernels
+
+        if rsi_kernels.enabled():
+            return rsi_kernels.dequantize_blockwise_rsi(codes, scale_inv, leading, srows, brows, scols, bcols)
     blocked = codes.float().reshape(leading, srows, brows, scols, bcols)
     scale = scale_inv.float().reshape(leading, srows, scols).unsqueeze(2).unsqueeze(-1)
     return (blocked * scale).to(dtype).reshape(codes.shape)
