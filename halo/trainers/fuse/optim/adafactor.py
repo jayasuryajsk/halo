@@ -231,7 +231,18 @@ class ShardedAdafactor:
         sr = self.stochastic_rounding and p.dtype == torch.bfloat16
         if g.ndim >= 2 and self._triton(g) and p.is_contiguous():
             scale_t = torch.full((), scale, dtype=torch.float32, device=g.device)  # no host sync
-            triton_kernels.apply_factored_update_(p, g.contiguous(), state["vr"], state["vc"], scale_t,
+            gc = g.contiguous()
+            if (
+                rsi_kernels.rsi_version() >= 2
+                and state["vr"].is_contiguous()
+                and state["vc"].is_contiguous()
+                and rsi_kernels.apply_factored_update_rsi_v2_(
+                    p, gc, state["vr"], state["vc"], scale_t,
+                    lr, self.weight_decay, 0.0, self.eps, stochastic=sr,
+                )
+            ):
+                return
+            triton_kernels.apply_factored_update_(p, gc, state["vr"], state["vc"], scale_t,
                                                   lr, self.weight_decay, 0.0, self.eps, stochastic=sr)
             return
         if g.ndim >= 2:

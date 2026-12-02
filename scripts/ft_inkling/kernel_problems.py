@@ -1367,6 +1367,67 @@ def reference_fn(codes, scale):
         atol=2e-2,
         split="fuse_rsi",
     ),
+    _p(
+        "inkling_rsi_05_rmsnorm_residual",
+        "fuse_rsi",
+        "triton",
+        "Inkling-2-Mini Rollout Fused Residual Add + RMSNorm",
+        (
+            "In Inkling-2-Mini's 24-layer decode/rollout loop, residual addition and RMSNorm run as "
+            "separate BF16 memory passes on hidden state [B, H=2048]. Write a single-pass fused Triton "
+            "kernel returning (normed, updated_residual) where updated_residual = x + residual and "
+            "normed = rms_norm(updated_residual, weight, eps=1e-6) in BF16."
+        ),
+        """
+import torch
+
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    B, H = 4096, 2048
+    x = torch.randn((B, H), device=device, dtype=torch.bfloat16, generator=g)
+    residual = torch.randn((B, H), device=device, dtype=torch.bfloat16, generator=g)
+    weight = torch.randn((H,), device=device, dtype=torch.bfloat16, generator=g) * 0.2 + 1.0
+    return (x, residual, weight)
+
+def reference_fn(x, residual, weight):
+    h = x.float() + residual.float()
+    rstd = torch.rsqrt(h.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    out = (h * rstd) * weight.float()
+    return (out.to(torch.bfloat16), h.to(torch.bfloat16))
+""",
+        rtol=2e-2,
+        atol=2e-2,
+        split="fuse_rsi",
+    ),
+    _p(
+        "inkling_rsi_06_moe_swiglu_act",
+        "fuse_rsi",
+        "triton",
+        "Inkling-2-Mini MoE Fused Gate+Up Split SwiGLU Activation",
+        (
+            "In Inkling-2-Mini's 128-expert MoE blocks (both forward/backward training and decode rollouts), "
+            "the fused gate_up projection outputs [M, 2*D] BF16, followed by chunk(2), SiLU(gate), and "
+            "elementwise multiply with up. Write a single-pass fused Triton kernel computing "
+            "silu(x[:, :D]) * x[:, D:] directly from [M, 2*D] BF16 -> [M, D] BF16."
+        ),
+        """
+import torch
+import torch.nn.functional as F
+
+def get_inputs(seed, device):
+    g = torch.Generator(device=device).manual_seed(seed)
+    M, D = 8192, 1408
+    gate_up = torch.randn((M, 2 * D), device=device, dtype=torch.bfloat16, generator=g)
+    return (gate_up,)
+
+def reference_fn(gate_up):
+    gate, up = gate_up.chunk(2, dim=-1)
+    return (F.silu(gate.float()) * up.float()).to(torch.bfloat16)
+""",
+        rtol=2e-2,
+        atol=2e-2,
+        split="fuse_rsi",
+    ),
 ]
 
 
@@ -1377,4 +1438,14 @@ def get_problems(split: str = "eval") -> list[KernelProblem]:
         return list(FUSE_RSI_PROBLEMS)
     if split == "all":
         return list(EVAL_PROBLEMS) + list(FUSE_RSI_PROBLEMS)
-    raise ValueError(f"Unknown split {split!r}; expected 'eval', 'fuse_rsi', or 'all'")
+    if split == "kb_eval":
+        from scripts.ft_inkling.kernelbench_loader import get_kernelbench_problems
+
+        return get_kernelbench_problems("eval")
+    if split == "full":
+        from scripts.ft_inkling.kernelbench_loader import get_kernelbench_problems
+
+        return list(EVAL_PROBLEMS) + get_kernelbench_problems("eval") + list(FUSE_RSI_PROBLEMS)
+    raise ValueError(
+        f"Unknown split {split!r}; expected 'eval', 'fuse_rsi', 'all', 'kb_eval', or 'full'"
+    )

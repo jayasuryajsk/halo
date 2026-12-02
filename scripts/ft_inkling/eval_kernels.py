@@ -179,16 +179,21 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-API-key GPU kernel evaluator for ft-inkling")
     ap.add_argument("--model", required=True, help="HF repo id or local checkpoint path")
     ap.add_argument("--lora-adapter", default=None, help="Optional PEFT LoRA adapter path")
-    ap.add_argument("--split", default="eval", choices=("eval", "fuse_rsi", "all"))
+    ap.add_argument(
+        "--split",
+        default="full",
+        choices=("eval", "fuse_rsi", "all", "kb_eval", "full"),
+        help="Benchmark split: eval (50 ops), kb_eval (50 held-out KernelBench L1+L2), fuse_rsi (6 RSI targets), all, or full (106 ops)",
+    )
     ap.add_argument("--limit", type=int, default=0, help="Evaluate only first N problems (0 = all)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--num-samples", type=int, default=1, help="Samples per problem (pass@k)")
-    ap.add_argument("--batch-size", type=int, default=8, help="Generation batch size")
+    ap.add_argument("--batch-size", type=int, default=16, help="Generation batch size")
     ap.add_argument("--reasoning-effort", default="low", help="Inkling-2 reasoning_effort (low/medium/high or empty)")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-new-tokens", type=int, default=2048)
-    ap.add_argument("--timeout", type=float, default=35.0)
+    ap.add_argument("--max-new-tokens", type=int, default=4096)
+    ap.add_argument("--timeout", type=float, default=45.0)
     ap.add_argument("--out", required=True, help="Output JSON report path")
     args = ap.parse_args()
 

@@ -149,7 +149,7 @@ def _collect_verified_winners(
     for idx, (prob, p_ids, c_ids_list, c_txt_list) in enumerate(
         zip(problems, prompt_ids_per_prob, comp_ids_per_prob, comp_txt_per_prob, strict=True), 1
     ):
-        passing: list[tuple[float, list[int]]] = []
+        passing: list[tuple[float, list[int], str]] = []
         for c_ids, comp_txt in zip(c_ids_list, c_txt_list, strict=True):
             vr = verify_candidate(prob, comp_txt, timeout_s=timeout_s, benchmark=True, warmup=5, iters=15)
             n_total += 1
@@ -159,13 +159,14 @@ def _collect_verified_winners(
             if vr.correct and vr.speedup > 0:
                 speedups_all.append(vr.speedup)
             if vr.fast_1:
-                passing.append((vr.speedup, c_ids))
+                passing.append((vr.speedup, c_ids, comp_txt))
 
         if passing:
             n_solved_probs += 1
             # Keep the top-K FASTEST verified solutions per problem!
             passing.sort(key=lambda x: x[0], reverse=True)
-            for spd, c_ids in passing[:keep_top_k]:
+            msgs = build_prompt(prob)
+            for spd, c_ids, comp_txt in passing[:keep_top_k]:
                 speedups_winners.append(spd)
                 # FuSE native pre-tokenized SFT format: exact input_ids + masked labels (-100 on prompt)
                 input_ids = p_ids + c_ids
@@ -175,7 +176,10 @@ def _collect_verified_winners(
                         "input_ids": input_ids,
                         "labels": labels,
                         "problem_id": prob.problem_id,
+                        "category": prob.category,
+                        "mode": prob.mode,
                         "speedup": round(spd, 4),
+                        "messages": msgs + [{"role": "assistant", "content": comp_txt}],
                     }
                 )
 
@@ -189,6 +193,23 @@ def _collect_verified_winners(
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
     out_jsonl.write_text(
         "\n".join(json.dumps({"input_ids": w["input_ids"], "labels": w["labels"]}) for w in winners)
+        + ("\n" if winners else ""),
+        encoding="utf-8",
+    )
+    readable_jsonl = out_jsonl.with_name(out_jsonl.stem + "_messages.jsonl")
+    readable_jsonl.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "problem_id": w["problem_id"],
+                    "category": w["category"],
+                    "mode": w["mode"],
+                    "speedup": w["speedup"],
+                    "messages": w["messages"],
+                }
+            )
+            for w in winners
+        )
         + ("\n" if winners else ""),
         encoding="utf-8",
     )
@@ -216,29 +237,46 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Online GPU-Verified Expert Iteration (ReST-EM) on Halo + FuSE v1")
     ap.add_argument("--model", required=True, help="Starting HF checkpoint path")
     ap.add_argument("--output-dir", required=True, help="Output directory for rounds & final HF export")
-    ap.add_argument("--rounds", type=int, default=2)
-    ap.add_argument("--problems-per-round", type=int, default=72)
+    ap.add_argument("--rounds", type=int, default=1)
+    ap.add_argument(
+        "--train-pool",
+        default="mixed",
+        choices=("disjoint", "kb_train", "mixed"),
+        help="Training problem pool: disjoint (72 standalone ops), kb_train (150 KernelBench L1+L2), or mixed (222 ops)",
+    )
+    ap.add_argument("--problems-per-round", type=int, default=222)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--keep-top-k", type=int, default=2)
-    ap.add_argument("--batch-size", type=int, default=36)
+    ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--max-new-tokens", type=int, default=2048)
+    ap.add_argument("--max-new-tokens", type=int, default=3584)
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--lr", type=float, default=4e-6)
-    ap.add_argument("--steps-per-round", type=int, default=16)
+    ap.add_argument("--steps-per-round", type=int, default=24)
     ap.add_argument("--chunk-tokens", type=int, default=8192)
+    ap.add_argument("--rsi-version", type=int, default=2, choices=(0, 1, 2), help="FUSE_RSI_KERNELS generation (0=v0, 1=v1, 2=v2)")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--timeout", type=float, default=25.0)
+    ap.add_argument("--timeout", type=float, default=35.0)
     args = ap.parse_args()
 
     out_root = Path(args.output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
-    all_problems = list(TRAIN_KERNEL_PROBLEMS)
+    if args.train_pool == "disjoint":
+        all_problems = list(TRAIN_KERNEL_PROBLEMS)
+    elif args.train_pool == "kb_train":
+        from scripts.ft_inkling.kernelbench_loader import get_kernelbench_problems
+
+        all_problems = get_kernelbench_problems("train")
+    else:
+        from scripts.ft_inkling.kernelbench_loader import get_kernelbench_problems
+
+        all_problems = list(TRAIN_KERNEL_PROBLEMS) + get_kernelbench_problems("train")
+    print(f"[rlvr] Loaded train_pool={args.train_pool}: {len(all_problems)} disjoint problems", flush=True)
     rng = random.Random(args.seed)
 
-    # Explicitly run FuSE v1 (powered by Gen 1's own verified Triton RSI kernels!)
+    # Select FuSE RSI generation (0=v0 baseline, 1=Gen 1 FuSE v1, 2=Gen 2 FuSE v2)
     env = os.environ.copy()
-    env["FUSE_RSI_KERNELS"] = "1"
+    env["FUSE_RSI_KERNELS"] = str(args.rsi_version)
 
     cur_model = args.model
     history: list[dict[str, Any]] = []

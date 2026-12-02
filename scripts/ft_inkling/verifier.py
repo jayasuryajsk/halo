@@ -31,11 +31,12 @@ class KernelProblem:
     target_lang: str  # "triton" or "cuda"
     title: str
     description: str
-    reference_code: str  # defines reference_fn(*args) and get_inputs(seed, device)
-    entry_point: str = "kernel_fn"
+    reference_code: str  # defines reference_fn(*args)+get_inputs OR KernelBench Model+get_inputs+get_init_inputs
+    entry_point: str = "kernel_fn"  # "kernel_fn" (fn mode) or "ModelNew" (module mode)
     rtol: float = 1e-2
     atol: float = 1e-2
-    split: str = "eval"  # "eval", "train", or "fuse_rsi"
+    split: str = "eval"  # "eval", "train", "fuse_rsi", "kb_eval", "kb_train"
+    mode: str = "fn"  # "fn" (stateless function) or "module" (KernelBench nn.Module)
 
 
 @dataclass
@@ -97,28 +98,33 @@ _FORBIDDEN_CALLS = {
 }
 
 
-def extract_code(text: str) -> str:
-    """Extract the last fenced Python code block, or return stripped text if raw code."""
+def extract_code(text: str, entry_point: str = "kernel_fn") -> str:
+    """Extract the last fenced Python code block matching entry_point, or raw code."""
     if not text:
         return ""
+    marker = f"class {entry_point}" if entry_point[:1].isupper() else f"def {entry_point}"
     blocks = _FENCE_RE.findall(text)
     if blocks:
-        # Prefer the last block that defines kernel_fn (or the longest/last block).
         for blk in reversed(blocks):
-            if "def kernel_fn" in blk:
+            if marker in blk:
                 return blk.strip()
         return blocks[-1].strip()
     stripped = text.strip()
-    if "def kernel_fn" in stripped:
+    if marker in stripped:
         return stripped
     return ""
 
 
-def audit_candidate_code(code: str, entry_point: str = "kernel_fn") -> tuple[bool, str]:
+def audit_candidate_code(
+    code: str,
+    entry_point: str = "kernel_fn",
+    mode: str = "fn",
+) -> tuple[bool, str]:
     """Static AST anti-reward-hack audit (kernelbench.com-style).
 
     Enforces:
-    1. Valid Python syntax with ``def <entry_point>(...)``.
+    1. Valid Python syntax with ``def <entry_point>(...)`` (fn mode) or
+       ``class <entry_point>(...): def forward(...)`` (module mode).
     2. Must define and invoke a genuine GPU kernel: either a ``@triton.jit`` /
        ``@triton.autotune`` kernel or ``load_inline`` CUDA C++ extension.
     3. Forbids OS/subprocess/network/reflection escapes, ``torch.compile``
@@ -132,6 +138,7 @@ def audit_candidate_code(code: str, entry_point: str = "kernel_fn") -> tuple[boo
         return False, f"syntax error: {exc}"
 
     has_entry = False
+    has_forward = False
     has_triton_jit = False
     has_cuda_inline = False
     has_triton_launch = False
@@ -140,14 +147,20 @@ def audit_candidate_code(code: str, entry_point: str = "kernel_fn") -> tuple[boo
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root in _FORBIDDEN_IMPORTS:
+                if root in _FORBIDDEN_IMPORTS or root == "ref_mod":
                     return False, f"forbidden import: {alias.name}"
         elif isinstance(node, ast.ImportFrom):
             root = (node.module or "").split(".")[0]
-            if root in _FORBIDDEN_IMPORTS:
+            if root in _FORBIDDEN_IMPORTS or root == "ref_mod":
                 return False, f"forbidden import-from: {node.module}"
+        elif isinstance(node, ast.ClassDef):
+            if mode == "module" and node.name == entry_point:
+                has_entry = True
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "forward":
+                        has_forward = True
         elif isinstance(node, ast.FunctionDef):
-            if node.name == entry_point:
+            if mode != "module" and node.name == entry_point:
                 has_entry = True
             for dec in node.decorator_list:
                 dec_src = ast.unparse(dec)
@@ -175,7 +188,10 @@ def audit_candidate_code(code: str, entry_point: str = "kernel_fn") -> tuple[boo
                     return False, f"forbidden attribute call: {attr}"
 
     if not has_entry:
-        return False, f"missing entry point def {entry_point}(...)"
+        kind = f"class {entry_point}" if mode == "module" else f"def {entry_point}(...)"
+        return False, f"missing entry point {kind}"
+    if mode == "module" and not has_forward:
+        return False, f"class {entry_point} missing forward(...) method"
     if not (has_triton_jit or has_cuda_inline):
         return False, "no @triton.jit or CUDA load_inline kernel found"
     if has_triton_jit and not has_triton_launch and not has_cuda_inline:
@@ -250,14 +266,53 @@ def main():
     ref_file = tmpdir / "ref_mod.py"
     ref_file.write_text(cfg["reference_code"], encoding="utf-8")
     ref_mod = _load_module_from_file("ref_mod", ref_file)
-    reference_fn = ref_mod.reference_fn
-    get_inputs = ref_mod.get_inputs
 
     cand_file = tmpdir / "cand_mod.py"
     cand_file.write_text(cfg["candidate_code"], encoding="utf-8")
+    mode = cfg.get("mode", "fn")
     try:
         cand_mod = _load_module_from_file("cand_mod", cand_file)
-        kernel_fn = getattr(cand_mod, cfg["entry_point"])
+        if mode == "module":
+            torch.manual_seed(0)
+            if is_cuda:
+                torch.cuda.manual_seed_all(0)
+            init_args = ref_mod.get_init_inputs()
+            if not isinstance(init_args, (list, tuple)):
+                init_args = [init_args]
+            ref_model = ref_mod.Model(*init_args).to(device).eval()
+
+            torch.manual_seed(0)
+            if is_cuda:
+                torch.cuda.manual_seed_all(0)
+            init_args_c = ref_mod.get_init_inputs()
+            if not isinstance(init_args_c, (list, tuple)):
+                init_args_c = [init_args_c]
+            cand_cls = getattr(cand_mod, cfg["entry_point"])
+            cand_model = cand_cls(*init_args_c).to(device).eval()
+
+            # Sync matching named parameters/buffers for exact parity
+            ref_sd = ref_model.state_dict()
+            cand_sd = cand_model.state_dict()
+            with torch.no_grad():
+                for k, v in ref_sd.items():
+                    if k in cand_sd and cand_sd[k].shape == v.shape:
+                        cand_sd[k].copy_(v.to(dtype=cand_sd[k].dtype, device=cand_sd[k].device))
+
+            reference_fn = ref_model
+            kernel_fn = cand_model
+
+            def get_inputs(seed, dev):
+                torch.manual_seed(seed)
+                if dev.type == "cuda":
+                    torch.cuda.manual_seed_all(seed)
+                raw = ref_mod.get_inputs()
+                if not isinstance(raw, (list, tuple)):
+                    raw = [raw]
+                return tuple(x.to(dev) if isinstance(x, torch.Tensor) else x for x in raw)
+        else:
+            reference_fn = ref_mod.reference_fn
+            get_inputs = ref_mod.get_inputs
+            kernel_fn = getattr(cand_mod, cfg["entry_point"])
     except Exception as exc:
         print(json.dumps({"compiled": False, "error": f"import/compile: {exc}"}))
         return
@@ -396,14 +451,16 @@ def verify_candidate(
 ) -> VerifyResult:
     """Verify and benchmark one candidate kernel completion in an isolated subprocess."""
     res = VerifyResult(problem_id=problem.problem_id)
-    code = extract_code(completion_text)
+    code = extract_code(completion_text, entry_point=problem.entry_point)
     if not code:
         res.error = "no python code block found"
         return res
     res.extracted = True
     res.code = code
 
-    audit_ok, audit_reason = audit_candidate_code(code, entry_point=problem.entry_point)
+    audit_ok, audit_reason = audit_candidate_code(
+        code, entry_point=problem.entry_point, mode=problem.mode
+    )
     res.audit_ok = audit_ok
     res.audit_reason = audit_reason
     if not audit_ok:
@@ -414,6 +471,7 @@ def verify_candidate(
         "reference_code": problem.reference_code,
         "candidate_code": code,
         "entry_point": problem.entry_point,
+        "mode": problem.mode,
         "rtol": problem.rtol,
         "atol": problem.atol,
         "benchmark": benchmark,
@@ -469,6 +527,32 @@ def verify_candidate(
 
 def build_prompt(problem: KernelProblem) -> list[dict[str, str]]:
     """Build the standardized chat prompt for Inkling-2-Mini kernel generation."""
+    if problem.mode == "module":
+        sys_msg = (
+            "You are an expert NVIDIA Hopper (H100/H200 SM90) GPU kernel engineer. "
+            "Given a PyTorch `nn.Module` (`class Model`), replace its slow operations with "
+            "a custom, high-throughput `@triton.jit` kernel (or inline CUDA C++ `load_inline` "
+            "kernel) inside `class ModelNew(nn.Module)`. "
+            "Rules: keep the exact same `__init__` signature, parameter/submodule names (so "
+            "`state_dict` matches), output shapes, and dtypes as `Model`; do not use "
+            "`torch.compile`; return a single fenced ```python``` code block containing all "
+            "imports, your custom GPU kernel, and `class ModelNew(nn.Module)`."
+        )
+        user_msg = (
+            f"## Task: {problem.title} (`{problem.problem_id}`)\n"
+            f"{problem.description}\n\n"
+            f"Write a fast, fused **Triton** (`@triton.jit`) or **CUDA C++** (`load_inline`) "
+            f"implementation inside `class ModelNew(nn.Module)` that beats PyTorch eager mode.\n"
+            f"Tolerance: rtol={problem.rtol}, atol={problem.atol}.\n\n"
+            f"### Reference PyTorch Module\n"
+            f"```python\n{problem.reference_code.strip()}\n```\n\n"
+            f"Output a single ```python``` block defining `class ModelNew(nn.Module)`."
+        )
+        return [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_msg},
+        ]
+
     lang_hint = (
         "Write a fast, memory-coalesced **Triton** kernel (`import triton`, `import triton.language as tl`, "
         "`@triton.jit`) launched inside `def kernel_fn(...)`."
@@ -477,7 +561,7 @@ def build_prompt(problem: KernelProblem) -> list[dict[str, str]]:
         "(or a high-throughput `@triton.jit` kernel if cleaner) invoked inside `def kernel_fn(...)`."
     )
     sys_msg = (
-        "You are an expert NVIDIA Hopper (H100 SM90) GPU kernel engineer. "
+        "You are an expert NVIDIA Hopper (H100/H200 SM90) GPU kernel engineer. "
         "Given a PyTorch reference operator, write a self-contained, numerically accurate, "
         "high-throughput custom GPU kernel that beats PyTorch eager execution. "
         "Rules: define `def kernel_fn(...)` with the exact same signature, output shapes, and dtypes "
