@@ -12,7 +12,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
+from halo.env import env_flag
+from halo.kernels.inkling2_residuals import inkling2_block_attention_residual
+from halo.kernels.inkling2_swiglu import inkling2_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -46,10 +50,14 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
-    """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
-    memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
-    at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
-    matmuls."""
+    """Each position's queries attend over its block states. On CUDA runs the fused Triton residual kernel with zero
+    ``[B, S, M, H]`` fp32 allocation; on CPU keeps the two-matmul fallback."""
+    if block_states.is_cuda and env_flag("HALO_INKLING2_TRITON_RESIDUAL", default=True):
+        hidden_size = partial_block_states.shape[-1]
+        queries = self.query.view(-1, hidden_size)
+        return inkling2_block_attention_residual(
+            block_states, partial_block_states, queries, eps=self.norm.eps
+        ).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -79,8 +87,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
-    which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    pass's block states. On CUDA runs the fused Triton residual kernel; on CPU keeps the two-matmul fallback."""
+    if block_states.is_cuda and env_flag("HALO_INKLING2_TRITON_RESIDUAL", default=True):
+        return inkling2_block_attention_residual(
+            block_states, partial_block_states, self.query[loop_layer_idx], eps=self.norm.eps
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -88,6 +99,138 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _softcapped_swiglu_forward(upstream):
+    """Fused Triton SoftcappedSwiGLU on CUDA bf16/fp16; upstream eager path on CPU or fp32."""
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if (
+            gate.is_cuda
+            and gate.dtype in (torch.bfloat16, torch.float16)
+            and env_flag("HALO_INKLING2_TRITON_SWIGLU", default=True)
+        ):
+            return inkling2_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+        return upstream(self, gate, up)
+
+    return forward
+
+
+def _fused_head_causal_lm_forward(upstream, output_cls, *, multimodal: bool):
+    """Chunked fused linear + softcap cross-entropy on CUDA training forwards with labels, avoiding the
+    ``[B, S, V]`` fp32 logits allocation while matching ``logit_softcap(lm_head(h).float())``."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        *args,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        labels=None,
+        use_cache=None,
+        logits_to_keep=0,
+        **kwargs,
+    ):
+        shift_labels = kwargs.get("shift_labels")
+        has_labels = labels is not None or shift_labels is not None
+        can_fuse = (
+            self.training
+            and has_labels
+            and not args
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and type(self.lm_head) is nn.Linear
+            and self.lm_head.bias is None
+            and self.lm_head.weight.is_cuda
+            and self.lm_head.weight.dtype in (torch.bfloat16, torch.float16)
+            and env_flag("HALO_INKLING2_FUSED_HEAD_LOSS", default=True)
+        )
+        if not can_fuse:
+            return upstream(
+                self,
+                input_ids,
+                *args,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **kwargs,
+            )
+
+        shift_labels = kwargs.pop("shift_labels", None)
+        num_items_in_batch = kwargs.pop("num_items_in_batch", None)
+        return_token_accuracy = bool(kwargs.pop("return_token_accuracy", False))
+        return_dict = kwargs.get("return_dict")
+        outputs = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+        hidden_states = outputs.last_hidden_state
+        if shift_labels is None:
+            shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
+            shift_targets = labels[..., 1:].contiguous().reshape(-1)
+        else:
+            shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
+            shift_targets = shift_labels.contiguous().reshape(-1)
+
+        weight = self.lm_head.weight
+        if not weight.requires_grad:
+            weight = weight.detach()
+
+        reduction = "sum" if num_items_in_batch is not None else "mean"
+        ce = liger_fused_linear_cross_entropy(
+            shift_hidden,
+            weight,
+            shift_targets,
+            None,
+            ignore_index=-100,
+            softcap=self.logit_softcap.softcap,
+            reduction=reduction,
+            accum_dtype=torch.float32,
+            return_predicted_tokens=return_token_accuracy,
+        )
+        if return_token_accuracy:
+            loss = ce.loss
+            valid = shift_targets != -100
+            token_accuracy = ((ce.predicted_tokens == shift_targets) & valid).sum() / valid.sum().clamp(min=1)
+        else:
+            loss = ce.loss if hasattr(ce, "loss") else ce
+            token_accuracy = None
+
+        if num_items_in_batch is not None:
+            loss = loss / num_items_in_batch
+
+        out_kwargs = {
+            "loss": loss,
+            "logits": None,
+            "cache": outputs.cache,
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "router_logits": getattr(outputs, "router_logits", None),
+        }
+        if multimodal:
+            out_kwargs["image_outputs"] = getattr(outputs, "image_outputs", None)
+            out_kwargs["video_outputs"] = getattr(outputs, "video_outputs", None)
+        result = output_cls(**out_kwargs)
+        if token_accuracy is not None:
+            result.token_accuracy = token_accuracy
+        if return_dict is False:
+            return result.to_tuple()
+        return result
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -320,6 +463,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    swiglu = cls("SoftcappedSwiGLU")
+    patch_layer_forward(swiglu, _softcapped_swiglu_forward(swiglu.forward))
+    output_cls = cls("CausalLMOutputWithPast")
+    for lm_name, is_mm in (("ForCausalLM", False), ("ForConditionalGeneration", True)):
+        lm_cls = cls(lm_name)
+        patch_layer_forward(lm_cls, _fused_head_causal_lm_forward(lm_cls.forward, output_cls, multimodal=is_mm))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
