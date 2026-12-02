@@ -1558,3 +1558,186 @@ def inkling2_dynamic_short_conv(
     conv_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _DynShortConvFn.apply(x, static_weight, dyn_weights, position_ids, conv_mask)
+
+
+# ---------------------------------------------------------------------------
+# 6. Fused RMSNorm + cast to weight dtype (eliminates fp32->bf16 copies after norms)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _rmsnorm_cast_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    inv_rms_ptr,
+    stride_x,
+    stride_o,
+    d_size: tl.constexpr,
+    eps: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    row = tl.program_id(0)
+    x_base = x_ptr + row * stride_x
+    o_base = out_ptr + row * stride_o
+
+    ss = 0.0
+    for d0 in range(0, d_size, block_d):
+        offs = d0 + tl.arange(0, block_d)
+        mask = offs < d_size
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        ss += tl.sum(x * x, axis=0)
+    inv_rms = 1.0 / tl.sqrt(ss / d_size + eps)
+    tl.store(inv_rms_ptr + row, inv_rms)
+
+    for d0 in range(0, d_size, block_d):
+        offs = d0 + tl.arange(0, block_d)
+        mask = offs < d_size
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(o_base + offs, w * (x * inv_rms), mask=mask)
+
+
+@triton.jit
+def _rmsnorm_cast_bwd_kernel(
+    x_ptr,
+    w_ptr,
+    dout_ptr,
+    inv_rms_ptr,
+    dx_ptr,
+    stride_x,
+    stride_do,
+    stride_dx,
+    d_size: tl.constexpr,
+    block_d: tl.constexpr,
+):
+    row = tl.program_id(0)
+    x_base = x_ptr + row * stride_x
+    do_base = dout_ptr + row * stride_do
+    dx_base = dx_ptr + row * stride_dx
+    ir = tl.load(inv_rms_ptr + row)
+
+    dot = 0.0
+    for d0 in range(0, d_size, block_d):
+        offs = d0 + tl.arange(0, block_d)
+        mask = offs < d_size
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(do_base + offs, mask=mask, other=0.0).to(tl.float32)
+        dot += tl.sum((dy * w) * (x * ir), axis=0)
+    c = dot / d_size
+
+    for d0 in range(0, d_size, block_d):
+        offs = d0 + tl.arange(0, block_d)
+        mask = offs < d_size
+        x = tl.load(x_base + offs, mask=mask, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(do_base + offs, mask=mask, other=0.0).to(tl.float32)
+        u = x * ir
+        tl.store(dx_base + offs, ir * (dy * w - u * c), mask=mask)
+
+
+class _RMSNormCastFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+        orig_shape = x.shape
+        d_size = orig_shape[-1]
+        x2 = x.reshape(-1, d_size)
+        if x2.stride(1) != 1:
+            x2 = x2.contiguous()
+        w_c = weight.contiguous()
+        n_rows = x2.shape[0]
+        out = torch.empty((n_rows, d_size), device=x.device, dtype=out_dtype)
+        inv_rms = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
+        block_d = min(1024, triton.next_power_of_2(d_size))
+        if n_rows > 0:
+            _rmsnorm_cast_fwd_kernel[(n_rows,)](
+                x2, w_c, out, inv_rms, x2.stride(0), out.stride(0), d_size=d_size, eps=eps, block_d=block_d, num_warps=4
+            )
+        ctx.save_for_backward(x2, w_c, inv_rms)
+        ctx.orig_shape = orig_shape
+        ctx.w_dtype = weight.dtype
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x2, w_c, inv_rms = ctx.saved_tensors
+        n_rows, d_size = x2.shape
+        do2 = grad_out.reshape(n_rows, d_size)
+        if do2.stride(1) != 1:
+            do2 = do2.contiguous()
+        dx = torch.empty((n_rows, d_size), device=x2.device, dtype=x2.dtype)
+        block_d = min(1024, triton.next_power_of_2(d_size))
+        if n_rows > 0:
+            _rmsnorm_cast_bwd_kernel[(n_rows,)](
+                x2,
+                w_c,
+                do2,
+                inv_rms,
+                dx,
+                x2.stride(0),
+                do2.stride(0),
+                dx.stride(0),
+                d_size=d_size,
+                block_d=block_d,
+                num_warps=4,
+            )
+        dw = None
+        if ctx.needs_input_grad[1]:
+            dw = (do2.float() * (x2.float() * inv_rms[:, None])).sum(dim=0).to(ctx.w_dtype)
+        return dx.view(ctx.orig_shape), dw, None, None
+
+
+def inkling2_rmsnorm_cast(x: torch.Tensor, weight: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
+    return _RMSNormCastFn.apply(x, weight, float(eps), out_dtype)
+
+
+# ---------------------------------------------------------------------------
+# 8. Fused residual cast+add kernels (zero intermediate fp32 copies)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _add_cast_kernel(
+    a_ptr,
+    b_ptr,
+    out_ptr,
+    n_elements,
+    block_size: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * block_size + tl.arange(0, block_size)
+    mask = offs < n_elements
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(b_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + offs, a + b, mask=mask)
+
+
+class _AddCastFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        a_c = a.contiguous()
+        b_c = b.contiguous()
+        n = a_c.numel()
+        out = torch.empty(a_c.shape, device=a_c.device, dtype=out_dtype)
+        if n > 0:
+            block_size = 1024
+            _add_cast_kernel[(triton.cdiv(n, block_size),)](a_c, b_c, out, n, block_size=block_size, num_warps=4)
+        ctx.a_dtype = a.dtype
+        ctx.b_dtype = b.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        da = grad_out if grad_out.dtype == ctx.a_dtype else grad_out.to(ctx.a_dtype)
+        if ctx.b_dtype == ctx.a_dtype:
+            db = da
+        elif grad_out.dtype == ctx.b_dtype:
+            db = grad_out
+        else:
+            db = grad_out.to(ctx.b_dtype)
+        return da, db, None
+
+
+def inkling2_add_cast(a: torch.Tensor, b: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    return _AddCastFn.apply(a, b, out_dtype)

@@ -10,8 +10,11 @@ import triton.language as tl
 
 _RCP_LN2_F = 1.4426950408889634
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
-_BM = 64
-_BN = 64
+# Tuned for Hopper/Blackwell SM90+ D=128: 8 warps + 3 stages for fwd; narrower BN=32 + 3 stages for bwd.
+_BM_FWD = 64
+_BN_FWD = 64
+_BM_BWD = 64
+_BN_BWD = 32
 
 
 @triton.jit
@@ -552,7 +555,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             pad_t = sinks
             stride_pb, stride_ps = 0, 0
 
-        grid = (triton.cdiv(seq_len, _BM), batch * h_q)
+        grid = (triton.cdiv(seq_len, _BM_FWD), batch * h_q)
         _inkling2_flash_fwd_kernel[grid](
             q,
             k,
@@ -602,11 +605,11 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             has_doc=has_doc,
             has_pad=has_pad,
             head_dim=head_dim,
-            bm=_BM,
-            bn=_BN,
+            bm=_BM_FWD,
+            bn=_BN_FWD,
             out_dtype=out_dtype,
-            num_warps=4,
-            num_stages=2,
+            num_warps=8,
+            num_stages=3,
         )
         ctx.save_for_backward(q, k, v, rel_logits, sinks, out, lse, doc_t if has_doc else None, pad_t if has_pad else None)
         ctx.scale = scale
@@ -645,7 +648,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
         dsink = torch.empty_like(sinks)
         delta = torch.empty_like(lse)
 
-        _inkling2_flash_bwd_dq_kernel[(triton.cdiv(seq_len, _BM), batch * h_q)](
+        _inkling2_flash_bwd_dq_kernel[(triton.cdiv(seq_len, _BM_BWD), batch * h_q)](
             q,
             k,
             v,
@@ -700,13 +703,13 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             has_doc=has_doc,
             has_pad=has_pad,
             head_dim=head_dim,
-            bm=_BM,
-            bn=_BN,
+            bm=_BM_BWD,
+            bn=_BN_BWD,
             out_dtype=out_dtype,
             num_warps=4,
-            num_stages=2,
+            num_stages=3,
         )
-        _inkling2_flash_bwd_dkdv_kernel[(triton.cdiv(seq_len, _BN), batch * h_kv)](
+        _inkling2_flash_bwd_dkdv_kernel[(triton.cdiv(seq_len, _BN_BWD), batch * h_kv)](
             q,
             k,
             v,
@@ -755,11 +758,11 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             has_doc=has_doc,
             has_pad=has_pad,
             head_dim=head_dim,
-            bm=_BM,
-            bn=_BN,
+            bm=_BM_BWD,
+            bn=_BN_BWD,
             out_dtype=out_dtype,
             num_warps=4,
-            num_stages=2,
+            num_stages=3,
         )
         return dq, dk, dv, drel, dsink, None, None, None, None
 
