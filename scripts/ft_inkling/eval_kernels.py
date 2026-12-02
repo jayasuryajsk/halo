@@ -188,12 +188,15 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0, help="Evaluate only first N problems (0 = all)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--num-samples", type=int, default=1, help="Samples per problem (pass@k)")
-    ap.add_argument("--batch-size", type=int, default=16, help="Generation batch size")
+    ap.add_argument("--batch-size", type=int, default=54, help="Generation batch size")
     ap.add_argument("--reasoning-effort", default="low", help="Inkling-2 reasoning_effort (low/medium/high or empty)")
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=0.95)
-    ap.add_argument("--max-new-tokens", type=int, default=4096)
-    ap.add_argument("--timeout", type=float, default=45.0)
+    ap.add_argument("--max-new-tokens", type=int, default=3072)
+    ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--iters", type=int, default=15)
+    ap.add_argument("--from-completions", default=None, help="Skip generation and verify saved completions JSON")
     ap.add_argument("--out", required=True, help="Output JSON report path")
     args = ap.parse_args()
 
@@ -202,47 +205,65 @@ def main() -> int:
         problems = problems[: args.limit]
 
     t0 = time.time()
-    print(f"[eval] Loading model={args.model} lora={args.lora_adapter} split={args.split} ({len(problems)} ops)")
-    model, tokenizer = _load_model_and_tokenizer(args.model, args.lora_adapter)
-    print(f"[eval] Model loaded in {time.time() - t0:.1f}s on {model.device}")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    comp_cache_path = out_path.with_suffix(".completions.json")
 
-    # Phase 1: Batched generation across all problems x num_samples
-    t_gen0 = time.time()
-    all_completions: list[list[str]] = [[] for _ in problems]
-    prompts = [_format_prompt(tokenizer, build_prompt(p), args.reasoning_effort) for p in problems]
-    for s_idx in range(args.num_samples):
-        for start in range(0, len(problems), args.batch_size):
-            batch_prompts = prompts[start : start + args.batch_size]
-            batch_out = _generate_batch(
-                model,
-                tokenizer,
-                batch_prompts,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                seed=args.seed + s_idx * 1009 + start,
-            )
-            for j, txt in enumerate(batch_out):
-                all_completions[start + j].append(txt)
-            done_n = min(start + args.batch_size, len(problems))
-            print(
-                f"[gen] sample {s_idx + 1}/{args.num_samples}: {done_n}/{len(problems)} "
-                f"({time.time() - t_gen0:.1f}s)",
-                flush=True,
-            )
+    if args.from_completions:
+        all_completions = json.loads(Path(args.from_completions).read_text(encoding="utf-8"))
+        print(f"[eval] Loaded {len(all_completions)} saved completions from {args.from_completions}", flush=True)
+    else:
+        print(f"[eval] Loading model={args.model} lora={args.lora_adapter} split={args.split} ({len(problems)} ops)")
+        model, tokenizer = _load_model_and_tokenizer(args.model, args.lora_adapter)
+        print(f"[eval] Model loaded in {time.time() - t0:.1f}s on {model.device}")
 
-    # Free GPU memory before running isolated CUDA verification/benchmark subprocesses!
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        # Phase 1: Batched generation across all problems x num_samples
+        t_gen0 = time.time()
+        all_completions = [[] for _ in problems]
+        prompts = [_format_prompt(tokenizer, build_prompt(p), args.reasoning_effort) for p in problems]
+        for s_idx in range(args.num_samples):
+            for start in range(0, len(problems), args.batch_size):
+                batch_prompts = prompts[start : start + args.batch_size]
+                batch_out = _generate_batch(
+                    model,
+                    tokenizer,
+                    batch_prompts,
+                    max_new_tokens=args.max_new_tokens,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    seed=args.seed + s_idx * 1009 + start,
+                )
+                for j, txt in enumerate(batch_out):
+                    all_completions[start + j].append(txt)
+                done_n = min(start + args.batch_size, len(problems))
+                print(
+                    f"[gen] sample {s_idx + 1}/{args.num_samples}: {done_n}/{len(problems)} "
+                    f"({time.time() - t_gen0:.1f}s)",
+                    flush=True,
+                )
 
-    # Phase 2: Isolated GPU verification & L2-flushed H100 benchmarking
+        comp_cache_path.write_text(json.dumps(all_completions), encoding="utf-8")
+        print(f"[eval] Saved completions cache to {comp_cache_path}", flush=True)
+
+        # Free GPU memory before running isolated CUDA verification/benchmark subprocesses!
+        del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Phase 2: Isolated GPU verification & L2-flushed benchmarking
     records: list[dict[str, Any]] = []
     for idx, (prob, completions) in enumerate(zip(problems, all_completions, strict=True), 1):
         p_t0 = time.time()
         attempts: list[VerifyResult] = []
         for comp in completions:
-            vr = verify_candidate(prob, comp, timeout_s=args.timeout, benchmark=True)
+            vr = verify_candidate(
+                prob,
+                comp,
+                timeout_s=args.timeout,
+                benchmark=True,
+                warmup=args.warmup,
+                iters=args.iters,
+            )
             attempts.append(vr)
 
         # Pick highest-reward (then highest-speedup) attempt as best

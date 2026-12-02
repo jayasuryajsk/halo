@@ -488,6 +488,16 @@ def verify_candidate(
         env = os.environ.copy()
         env.setdefault("TORCH_EXTENSIONS_DIR", str(Path(tmpdir) / "torch_ext"))
         env.setdefault("TRITON_CACHE_DIR", str(Path(tmpdir) / "triton_cache"))
+        env.setdefault("MAX_JOBS", "8")
+        if "TORCH_CUDA_ARCH_LIST" not in env:
+            try:
+                import torch as _t
+
+                if _t.cuda.is_available():
+                    _maj, _mn = _t.cuda.get_device_capability(0)
+                    env["TORCH_CUDA_ARCH_LIST"] = f"{_maj}.{_mn}"
+            except Exception:
+                pass
         try:
             proc = subprocess.run(
                 [exe, str(worker_path), str(payload_path)],

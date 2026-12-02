@@ -151,7 +151,7 @@ def _collect_verified_winners(
     ):
         passing: list[tuple[float, list[int], str]] = []
         for c_ids, comp_txt in zip(c_ids_list, c_txt_list, strict=True):
-            vr = verify_candidate(prob, comp_txt, timeout_s=timeout_s, benchmark=True, warmup=5, iters=15)
+            vr = verify_candidate(prob, comp_txt, timeout_s=timeout_s, benchmark=True, warmup=3, iters=10)
             n_total += 1
             n_compiled += int(vr.compiled)
             n_correct += int(vr.correct)
@@ -270,7 +270,22 @@ def main() -> int:
     else:
         from scripts.ft_inkling.kernelbench_loader import get_kernelbench_problems
 
-        all_problems = list(TRAIN_KERNEL_PROBLEMS) + get_kernelbench_problems("train")
+        kb_l1 = get_kernelbench_problems("train", levels=("level_1",))
+        kb_l2 = get_kernelbench_problems("train", levels=("level_2",))
+        kb_tr = []
+        for i in range(max(len(kb_l1), len(kb_l2))):
+            if i < len(kb_l1):
+                kb_tr.append(kb_l1[i])
+            if i < len(kb_l2):
+                kb_tr.append(kb_l2[i])
+        # Interleave standalone Triton/CUDA ops and Stanford KernelBench L1+L2 ops 50/50
+        all_problems = []
+        max_len = max(len(TRAIN_KERNEL_PROBLEMS), len(kb_tr))
+        for i in range(max_len):
+            if i < len(TRAIN_KERNEL_PROBLEMS):
+                all_problems.append(TRAIN_KERNEL_PROBLEMS[i])
+            if i < len(kb_tr):
+                all_problems.append(kb_tr[i])
     print(f"[rlvr] Loaded train_pool={args.train_pool}: {len(all_problems)} disjoint problems", flush=True)
     rng = random.Random(args.seed)
 
@@ -285,7 +300,7 @@ def main() -> int:
         round_dir = out_root / f"round_{r_idx}"
         round_dir.mkdir(parents=True, exist_ok=True)
         n_pick = min(args.problems_per_round, len(all_problems))
-        chosen = all_problems if n_pick == len(all_problems) else rng.sample(all_problems, n_pick)
+        chosen = all_problems[:n_pick]
         winners_jsonl = round_dir / "winners.jsonl"
 
         print(f"\n=== ONLINE GPU-VERIFIED RLVR (ReST-EM) ROUND {r_idx}/{args.rounds} (model={cur_model}) ===", flush=True)
