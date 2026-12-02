@@ -204,11 +204,13 @@ def compute_reward(result: VerifyResult) -> float:
 
 
 _WORKER_SCRIPT = r'''
+import importlib.util
 import json
 import math
 import statistics
 import sys
 import traceback
+from pathlib import Path
 import torch
 
 def _to_tuple(out):
@@ -225,23 +227,33 @@ def _clone_args(args):
             out.append(a)
     return tuple(out)
 
+def _load_module_from_file(name, path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 def main():
-    payload_path = sys.argv[1]
+    payload_path = Path(sys.argv[1])
+    tmpdir = payload_path.parent
     with open(payload_path, "r") as f:
         cfg = json.load(f)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     is_cuda = device.type == "cuda"
 
-    ref_ns = {"torch": torch}
-    exec(cfg["reference_code"], ref_ns)
-    reference_fn = ref_ns["reference_fn"]
-    get_inputs = ref_ns["get_inputs"]
+    ref_file = tmpdir / "ref_mod.py"
+    ref_file.write_text(cfg["reference_code"], encoding="utf-8")
+    ref_mod = _load_module_from_file("ref_mod", ref_file)
+    reference_fn = ref_mod.reference_fn
+    get_inputs = ref_mod.get_inputs
 
-    cand_ns = {"torch": torch}
+    cand_file = tmpdir / "cand_mod.py"
+    cand_file.write_text(cfg["candidate_code"], encoding="utf-8")
     try:
-        exec(cfg["candidate_code"], cand_ns)
-        kernel_fn = cand_ns[cfg["entry_point"]]
+        cand_mod = _load_module_from_file("cand_mod", cand_file)
+        kernel_fn = getattr(cand_mod, cfg["entry_point"])
     except Exception as exc:
         print(json.dumps({"compiled": False, "error": f"import/compile: {exc}"}))
         return
@@ -372,7 +384,7 @@ def verify_candidate(
     problem: KernelProblem,
     completion_text: str,
     *,
-    timeout_s: float = 35.0,
+    timeout_s: float = 55.0,
     benchmark: bool = True,
     warmup: int = 8,
     iters: int = 25,

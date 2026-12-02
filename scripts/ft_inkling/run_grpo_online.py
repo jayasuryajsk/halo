@@ -159,7 +159,7 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=3e-6)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--steps-per-round", type=int, default=12)
-    ap.add_argument("--chunk-tokens", type=int, default=16384)
+    ap.add_argument("--chunk-tokens", type=int, default=8192)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--timeout", type=float, default=30.0)
     args = ap.parse_args()
@@ -202,14 +202,14 @@ def main() -> int:
                 "path": cur_model,
                 "dtype": "bfloat16",
                 "device_map": "cuda:0",
-                "attn_implementation": "sdpa",
+                "attn_implementation": "eager",
                 "trust_remote_code": True,
             },
             "data": {
                 "train": str(rollout_jsonl),
-                "max_length": 4096,
+                "max_length": args.chunk_tokens,
                 "chunk_tokens": args.chunk_tokens,
-                "buckets": [1024, 2048, 4096],
+                "buckets": [args.chunk_tokens],
                 "pack": True,
             },
             "train": {
