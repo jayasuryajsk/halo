@@ -119,22 +119,32 @@ def _run_one_version(
     combined = proc.stdout + "\n" + proc.stderr
     (run_dir / "run.log").write_text(combined, encoding="utf-8")
 
-    # Parse metrics.jsonl written by FuSE if present, else parse stdout
-    metrics_file = run_dir / "out" / "metrics.jsonl"
+    # Parse FuSE JSON step events straight from stdout
     step_records: list[dict[str, Any]] = []
-    if metrics_file.exists():
-        for line in metrics_file.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and '"event": "step"' in line:
+            try:
                 step_records.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
 
-    # Drop step 1 (JIT warmup) when computing steady-state median/mean step time
-    steady = step_records[1:] if len(step_records) > 1 else step_records
+    # Drop first 2 warmup steps (Triton JIT + cache warmup) when computing steady-state metrics
+    steady = step_records[2:] if len(step_records) > 2 else step_records[-1:]
     losses = [float(r["loss"]) for r in step_records if "loss" in r]
-    step_times = [float(r.get("step_s", r.get("step_time_s", 0.0))) for r in steady if r.get("step_s") or r.get("step_time_s")]
-    opt_stats = [float(r["update_stats_s"]) for r in steady if "update_stats_s" in r]
-    opt_apply = [float(r["update_apply_s"]) for r in steady if "update_apply_s" in r]
-    peaks = [float(r["peak_gib"]) for r in step_records if "peak_gib" in r]
+    step_times = [float(r["seconds"]) for r in steady if "seconds" in r]
+    opt_stats = [float(r["phases"]["update_stats"]) for r in steady if "phases" in r and "update_stats" in r["phases"]]
+    opt_apply = [float(r["phases"]["update_apply"]) for r in steady if "phases" in r and "update_apply" in r["phases"]]
+    opt_wait = [float(r["phases"]["update_wait"]) for r in steady if "phases" in r and "update_wait" in r["phases"]]
+    fwd_times = [float(r["phases"]["forward"]) for r in steady if "phases" in r and "forward" in r["phases"]]
+    replay_times = [float(r["phases"]["replay"]) for r in steady if "phases" in r and "replay" in r["phases"]]
+    peaks = [
+        float(r["memory"]["gpu_peak_reserved_gib"][0])
+        for r in step_records
+        if "memory" in r and r["memory"].get("gpu_peak_reserved_gib")
+    ]
+    h2d_bytes = sum(int(r.get("transfer", {}).get("h2d_bytes", 0)) for r in steady)
+    d2h_bytes = sum(int(r.get("transfer", {}).get("d2h_bytes", 0)) for r in steady)
 
     mean_step_s = sum(step_times) / len(step_times) if step_times else 0.0
     tokens_per_step = chunk_tokens * chunks_per_step
@@ -144,12 +154,18 @@ def _run_one_version(
         "version": f"FuSE v{version}",
         "fuse_rsi_kernels": version,
         "steps": steps,
+        "steady_steps": len(steady),
         "tokens_per_step": tokens_per_step,
         "mean_steady_step_s": round(mean_step_s, 4),
         "tok_per_s": round(tok_per_s, 1),
+        "mean_forward_s": round(sum(fwd_times) / len(fwd_times), 4) if fwd_times else None,
+        "mean_replay_s": round(sum(replay_times) / len(replay_times), 4) if replay_times else None,
+        "mean_update_wait_s": round(sum(opt_wait) / len(opt_wait), 4) if opt_wait else None,
         "mean_update_stats_s": round(sum(opt_stats) / len(opt_stats), 4) if opt_stats else None,
         "mean_update_apply_s": round(sum(opt_apply) / len(opt_apply), 4) if opt_apply else None,
         "peak_gib": round(max(peaks), 2) if peaks else None,
+        "steady_h2d_bytes": h2d_bytes,
+        "steady_d2h_bytes": d2h_bytes,
         "losses": [round(x, 5) for x in losses],
         "wall_elapsed_s": elapsed_s,
     }
