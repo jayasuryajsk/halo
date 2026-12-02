@@ -506,331 +506,262 @@ def _ensure_last_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
-@torch.library.custom_op("halo::inkling2_flash_attn_fwd", mutates_args=())
-def _inkling2_flash_attn_fwd_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    rel_logits: torch.Tensor,
-    sinks: torch.Tensor,
-    scale: float,
-    sliding_window: int,
-    doc_ids: torch.Tensor | None = None,
-    key_padding_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    q = _ensure_last_contiguous(q)
-    k = _ensure_last_contiguous(k)
-    v = _ensure_last_contiguous(v)
-    rel_logits = _ensure_last_contiguous(rel_logits)
-    sinks = _ensure_last_contiguous(sinks)
+class _Inkling2FlashAttentionFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        rel_logits: torch.Tensor,
+        sinks: torch.Tensor,
+        scale: float,
+        sliding_window: int,
+        doc_ids: torch.Tensor | None,
+        key_padding_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        q = _ensure_last_contiguous(q)
+        k = _ensure_last_contiguous(k)
+        v = _ensure_last_contiguous(v)
+        rel_logits = _ensure_last_contiguous(rel_logits)
+        sinks = _ensure_last_contiguous(sinks)
 
-    batch, h_q, seq_len, head_dim = q.shape
-    h_kv = k.shape[1]
-    rel_extent = rel_logits.shape[-1]
-    g = h_q // h_kv
-    out_dtype = _triton_dtype(q.dtype)
+        batch, h_q, seq_len, head_dim = q.shape
+        h_kv = k.shape[1]
+        rel_extent = rel_logits.shape[-1]
+        g = h_q // h_kv
+        out_dtype = _triton_dtype(q.dtype)
 
-    out = torch.empty((batch, h_q, seq_len, head_dim), device=q.device, dtype=q.dtype)
-    lse = torch.empty((batch, h_q, seq_len), device=q.device, dtype=torch.float32)
+        # Write output directly in [B, S, H_q, D] layout to avoid an extra transpose+contiguous copy.
+        out = torch.empty((batch, seq_len, h_q, head_dim), device=q.device, dtype=q.dtype)
+        lse = torch.empty((batch, h_q, seq_len), device=q.device, dtype=torch.float32)
 
-    has_doc = doc_ids is not None
-    if has_doc:
-        doc_t = doc_ids.to(device=q.device, dtype=torch.int32).contiguous()
-        stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
-    else:
-        doc_t = sinks
-        stride_db, stride_ds = 0, 0
+        has_doc = doc_ids is not None
+        if has_doc:
+            doc_t = doc_ids.to(device=q.device, dtype=torch.int32).contiguous()
+            stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
+        else:
+            doc_t = sinks
+            stride_db, stride_ds = 0, 0
 
-    has_pad = key_padding_mask is not None
-    if has_pad:
-        pad_t = key_padding_mask.to(device=q.device, dtype=torch.int32).contiguous()
-        stride_pb, stride_ps = pad_t.stride(0), pad_t.stride(1)
-    else:
-        pad_t = sinks
-        stride_pb, stride_ps = 0, 0
+        has_pad = key_padding_mask is not None
+        if has_pad:
+            pad_t = key_padding_mask.to(device=q.device, dtype=torch.int32).contiguous()
+            stride_pb, stride_ps = pad_t.stride(0), pad_t.stride(1)
+        else:
+            pad_t = sinks
+            stride_pb, stride_ps = 0, 0
 
-    grid = (triton.cdiv(seq_len, _BM), batch * h_q)
-    _inkling2_flash_fwd_kernel[grid](
-        q,
-        k,
-        v,
-        rel_logits,
-        sinks,
-        doc_t,
-        pad_t,
-        out,
-        lse,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        q.stride(3),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        k.stride(3),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        v.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        rel_logits.stride(3),
-        sinks.stride(0),
-        sinks.stride(1),
-        sinks.stride(2),
-        stride_db,
-        stride_ds,
-        stride_pb,
-        stride_ps,
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
-        lse.stride(0),
-        lse.stride(1),
-        lse.stride(2),
-        h_q=h_q,
-        g=g,
-        seq_len=seq_len,
-        rel_extent=rel_extent,
-        scale_log2=scale * _RCP_LN2_F,
-        window=sliding_window,
-        has_doc=has_doc,
-        has_pad=has_pad,
-        head_dim=head_dim,
-        bm=_BM,
-        bn=_BN,
-        out_dtype=out_dtype,
-        num_warps=4,
-        num_stages=2,
-    )
-    return out, lse
+        grid = (triton.cdiv(seq_len, _BM), batch * h_q)
+        _inkling2_flash_fwd_kernel[grid](
+            q,
+            k,
+            v,
+            rel_logits,
+            sinks,
+            doc_t,
+            pad_t,
+            out,
+            lse,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            rel_logits.stride(0),
+            rel_logits.stride(1),
+            rel_logits.stride(2),
+            rel_logits.stride(3),
+            sinks.stride(0),
+            sinks.stride(1),
+            sinks.stride(2),
+            stride_db,
+            stride_ds,
+            stride_pb,
+            stride_ps,
+            out.stride(0),
+            out.stride(2),
+            out.stride(1),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            h_q=h_q,
+            g=g,
+            seq_len=seq_len,
+            rel_extent=rel_extent,
+            scale_log2=scale * _RCP_LN2_F,
+            window=sliding_window,
+            has_doc=has_doc,
+            has_pad=has_pad,
+            head_dim=head_dim,
+            bm=_BM,
+            bn=_BN,
+            out_dtype=out_dtype,
+            num_warps=4,
+            num_stages=2,
+        )
+        ctx.save_for_backward(q, k, v, rel_logits, sinks, out, lse, doc_t if has_doc else None, pad_t if has_pad else None)
+        ctx.scale = scale
+        ctx.sliding_window = sliding_window
+        return out
 
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, k, v, rel_logits, sinks, out, lse, doc_t, pad_t = ctx.saved_tensors
+        do = grad_out.contiguous()
 
-@_inkling2_flash_attn_fwd_op.register_fake
-def _inkling2_flash_attn_fwd_fake(
-    q, k, v, rel_logits, sinks, scale, sliding_window, doc_ids=None, key_padding_mask=None
-):
-    batch, h_q, seq_len, head_dim = q.shape
-    return (
-        torch.empty((batch, h_q, seq_len, head_dim), device=q.device, dtype=q.dtype),
-        torch.empty((batch, h_q, seq_len), device=q.device, dtype=torch.float32),
-    )
+        batch, h_q, seq_len, head_dim = q.shape
+        h_kv = k.shape[1]
+        rel_extent = rel_logits.shape[-1]
+        g = h_q // h_kv
+        out_dtype = _triton_dtype(q.dtype)
 
+        has_doc = doc_t is not None
+        if has_doc:
+            stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
+        else:
+            doc_t = sinks
+            stride_db, stride_ds = 0, 0
 
-@torch.library.custom_op("halo::inkling2_flash_attn_bwd", mutates_args=())
-def _inkling2_flash_attn_bwd_op(
-    do: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    rel_logits: torch.Tensor,
-    sinks: torch.Tensor,
-    out: torch.Tensor,
-    lse: torch.Tensor,
-    scale: float,
-    sliding_window: int,
-    doc_ids: torch.Tensor | None = None,
-    key_padding_mask: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    do = do.contiguous()
-    q = _ensure_last_contiguous(q)
-    k = _ensure_last_contiguous(k)
-    v = _ensure_last_contiguous(v)
-    rel_logits = _ensure_last_contiguous(rel_logits)
-    sinks = _ensure_last_contiguous(sinks)
-    out = out.contiguous()
+        has_pad = pad_t is not None
+        if has_pad:
+            stride_pb, stride_ps = pad_t.stride(0), pad_t.stride(1)
+        else:
+            pad_t = sinks
+            stride_pb, stride_ps = 0, 0
 
-    batch, h_q, seq_len, head_dim = q.shape
-    h_kv = k.shape[1]
-    rel_extent = rel_logits.shape[-1]
-    g = h_q // h_kv
-    out_dtype = _triton_dtype(q.dtype)
+        dq = torch.empty_like(q)
+        dk = torch.empty_like(k)
+        dv = torch.empty_like(v)
+        drel = torch.zeros_like(rel_logits)
+        dsink = torch.empty_like(sinks)
+        delta = torch.empty_like(lse)
 
-    has_doc = doc_ids is not None
-    if has_doc:
-        doc_t = doc_ids.to(device=q.device, dtype=torch.int32).contiguous()
-        stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
-    else:
-        doc_t = sinks
-        stride_db, stride_ds = 0, 0
-
-    has_pad = key_padding_mask is not None
-    if has_pad:
-        pad_t = key_padding_mask.to(device=q.device, dtype=torch.int32).contiguous()
-        stride_pb, stride_ps = pad_t.stride(0), pad_t.stride(1)
-    else:
-        pad_t = sinks
-        stride_pb, stride_ps = 0, 0
-
-    dq = torch.empty_like(q)
-    dk = torch.empty_like(k)
-    dv = torch.empty_like(v)
-    drel = torch.zeros_like(rel_logits)
-    dsink = torch.empty_like(sinks)
-    delta = torch.empty_like(lse)
-
-    _inkling2_flash_bwd_dq_kernel[(triton.cdiv(seq_len, _BM), batch * h_q)](
-        q,
-        k,
-        v,
-        rel_logits,
-        sinks,
-        doc_t,
-        pad_t,
-        out,
-        do,
-        lse,
-        dq,
-        drel,
-        dsink,
-        delta,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        q.stride(3),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        k.stride(3),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        v.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        rel_logits.stride(3),
-        sinks.stride(0),
-        sinks.stride(1),
-        sinks.stride(2),
-        stride_db,
-        stride_ds,
-        stride_pb,
-        stride_ps,
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
-        lse.stride(0),
-        lse.stride(1),
-        lse.stride(2),
-        h_q=h_q,
-        g=g,
-        seq_len=seq_len,
-        rel_extent=rel_extent,
-        scale=scale,
-        scale_log2=scale * _RCP_LN2_F,
-        window=sliding_window,
-        has_doc=has_doc,
-        has_pad=has_pad,
-        head_dim=head_dim,
-        bm=_BM,
-        bn=_BN,
-        out_dtype=out_dtype,
-        num_warps=4,
-        num_stages=2,
-    )
-    _inkling2_flash_bwd_dkdv_kernel[(triton.cdiv(seq_len, _BN), batch * h_kv)](
-        q,
-        k,
-        v,
-        rel_logits,
-        doc_t,
-        pad_t,
-        do,
-        lse,
-        delta,
-        dk,
-        dv,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        q.stride(3),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        k.stride(3),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        v.stride(3),
-        rel_logits.stride(0),
-        rel_logits.stride(1),
-        rel_logits.stride(2),
-        rel_logits.stride(3),
-        stride_db,
-        stride_ds,
-        stride_pb,
-        stride_ps,
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
-        lse.stride(0),
-        lse.stride(1),
-        lse.stride(2),
-        h_kv=h_kv,
-        g=g,
-        seq_len=seq_len,
-        rel_extent=rel_extent,
-        scale=scale,
-        scale_log2=scale * _RCP_LN2_F,
-        window=sliding_window,
-        has_doc=has_doc,
-        has_pad=has_pad,
-        head_dim=head_dim,
-        bm=_BM,
-        bn=_BN,
-        out_dtype=out_dtype,
-        num_warps=4,
-        num_stages=2,
-    )
-    return dq, dk, dv, drel, dsink
-
-
-@_inkling2_flash_attn_bwd_op.register_fake
-def _inkling2_flash_attn_bwd_fake(
-    do, q, k, v, rel_logits, sinks, out, lse, scale, sliding_window, doc_ids=None, key_padding_mask=None
-):
-    return (
-        torch.empty_like(q),
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(rel_logits),
-        torch.empty_like(sinks),
-    )
-
-
-def _setup_context(ctx, inputs, output):
-    q, k, v, rel_logits, sinks, scale, sliding_window, doc_ids, key_padding_mask = inputs
-    out, lse = output
-    ctx.save_for_backward(q, k, v, rel_logits, sinks, out, lse, doc_ids, key_padding_mask)
-    ctx.scale = scale
-    ctx.sliding_window = sliding_window
-
-
-def _backward(ctx, grad_out, _grad_lse):
-    q, k, v, rel_logits, sinks, out, lse, doc_ids, key_padding_mask = ctx.saved_tensors
-    dq, dk, dv, drel, dsink = _inkling2_flash_attn_bwd_op(
-        grad_out,
-        q,
-        k,
-        v,
-        rel_logits,
-        sinks,
-        out,
-        lse,
-        ctx.scale,
-        ctx.sliding_window,
-        doc_ids,
-        key_padding_mask,
-    )
-    return dq, dk, dv, drel, dsink, None, None, None, None
-
-
-_inkling2_flash_attn_fwd_op.register_autograd(_backward, setup_context=_setup_context)
+        _inkling2_flash_bwd_dq_kernel[(triton.cdiv(seq_len, _BM), batch * h_q)](
+            q,
+            k,
+            v,
+            rel_logits,
+            sinks,
+            doc_t,
+            pad_t,
+            out,
+            do,
+            lse,
+            dq,
+            drel,
+            dsink,
+            delta,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            rel_logits.stride(0),
+            rel_logits.stride(1),
+            rel_logits.stride(2),
+            rel_logits.stride(3),
+            sinks.stride(0),
+            sinks.stride(1),
+            sinks.stride(2),
+            stride_db,
+            stride_ds,
+            stride_pb,
+            stride_ps,
+            out.stride(0),
+            out.stride(2),
+            out.stride(1),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            h_q=h_q,
+            g=g,
+            seq_len=seq_len,
+            rel_extent=rel_extent,
+            scale=ctx.scale,
+            scale_log2=ctx.scale * _RCP_LN2_F,
+            window=ctx.sliding_window,
+            has_doc=has_doc,
+            has_pad=has_pad,
+            head_dim=head_dim,
+            bm=_BM,
+            bn=_BN,
+            out_dtype=out_dtype,
+            num_warps=4,
+            num_stages=2,
+        )
+        _inkling2_flash_bwd_dkdv_kernel[(triton.cdiv(seq_len, _BN), batch * h_kv)](
+            q,
+            k,
+            v,
+            rel_logits,
+            doc_t,
+            pad_t,
+            do,
+            lse,
+            delta,
+            dk,
+            dv,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            q.stride(3),
+            k.stride(0),
+            k.stride(1),
+            k.stride(2),
+            k.stride(3),
+            v.stride(0),
+            v.stride(1),
+            v.stride(2),
+            v.stride(3),
+            rel_logits.stride(0),
+            rel_logits.stride(1),
+            rel_logits.stride(2),
+            rel_logits.stride(3),
+            stride_db,
+            stride_ds,
+            stride_pb,
+            stride_ps,
+            out.stride(0),
+            out.stride(2),
+            out.stride(1),
+            out.stride(3),
+            lse.stride(0),
+            lse.stride(1),
+            lse.stride(2),
+            h_kv=h_kv,
+            g=g,
+            seq_len=seq_len,
+            rel_extent=rel_extent,
+            scale=ctx.scale,
+            scale_log2=ctx.scale * _RCP_LN2_F,
+            window=ctx.sliding_window,
+            has_doc=has_doc,
+            has_pad=has_pad,
+            head_dim=head_dim,
+            bm=_BM,
+            bn=_BN,
+            out_dtype=out_dtype,
+            num_warps=4,
+            num_stages=2,
+        )
+        return dq, dk, dv, drel, dsink, None, None, None, None
 
 
 def inkling2_flash_attention(
@@ -845,7 +776,7 @@ def inkling2_flash_attention(
     key_padding_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return ``[B, S, H_q, D]`` matching Halo's ``inkling2_relative_flex_attention`` contract."""
-    out, _ = _inkling2_flash_attn_fwd_op(
+    return _Inkling2FlashAttentionFn.apply(
         query,
         key,
         value,
@@ -856,4 +787,3 @@ def inkling2_flash_attention(
         doc_ids,
         key_padding_mask,
     )
-    return out.transpose(1, 2).contiguous()

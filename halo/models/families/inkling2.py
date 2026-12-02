@@ -15,6 +15,16 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 
 from halo.env import env_flag
+from halo.kernels.inkling2_moe import inkling2_grouped_moe_forward
+from halo.kernels.inkling2_ops import (
+    inkling2_dual_rmsnorm_cat,
+    inkling2_dynamic_short_conv,
+    inkling2_l2_clip,
+    inkling2_message_gate_mix,
+    inkling2_short_conv,
+    inkling2_sigmoid_gate_mul,
+    inkling2_unweighted_rmsnorm,
+)
 from halo.kernels.inkling2_residuals import inkling2_block_attention_residual
 from halo.kernels.inkling2_swiglu import inkling2_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -31,10 +41,15 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start,
+# whether a row restarts, and cached log-scaling factors.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+_LOG_SCALE_TAU_ATTR = "_inkling2_log_scale_tau"
+# Deferred ``message_input`` handoff so gradient checkpointing recomputes messages inside each looped layer instead of
+# holding all 24 fp32 ``[B, S, 4, H]`` message tensors live across the forward pass.
+_DEFER_MSG_ATTR = "_inkling2_defer_messages"
+_DEFERRED_MSG_ATTR = "_inkling2_deferred_message_spec"
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -75,8 +90,15 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA fuses the dual unweighted RMSNorm +
+    concat + cast and the final tanh gate mix into Triton kernels while keeping the three linear calls intact for
+    FSDP2 and PEFT hooks."""
+    if hidden_states.is_cuda and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+        gate_in = inkling2_dual_rmsnorm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+        gate_hidden_states = self.down_proj(gate_in).float()
+        forget_raw = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+        message_raw = _gate_projection(self.message_gate_proj, gate_hidden_states)
+        return inkling2_message_gate_mix(hidden_states, message, forget_raw, message_raw)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
@@ -87,7 +109,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
-    pass's block states. On CUDA runs the fused Triton residual kernel; on CPU keeps the two-matmul fallback."""
+    pass's block states. When deferred under gradient checkpointing, hands a zero-byte handle to the loop layer so
+    messages are computed inside the layer's checkpoint boundary instead of staying live across all 24 loop calls."""
+    if getattr(self, _DEFER_MSG_ATTR, False):
+        token = block_states.new_empty(0)
+        setattr(token, _DEFERRED_MSG_ATTR, (self, block_states, partial_block_states, loop_layer_idx))
+        return token
     if block_states.is_cuda and env_flag("HALO_INKLING2_TRITON_RESIDUAL", default=True):
         return inkling2_block_attention_residual(
             block_states, partial_block_states, self.query[loop_layer_idx], eps=self.norm.eps
@@ -99,6 +126,97 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _cached_log_scale_tau(position_ids: torch.Tensor, alpha: float, n_floor: float) -> torch.Tensor:
+    cache = getattr(position_ids, _LOG_SCALE_TAU_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _LOG_SCALE_TAU_ATTR, cache)
+    key = (alpha, n_floor)
+    if key not in cache:
+        cache[key] = 1.0 + alpha * torch.log(((position_ids + 1).float() / n_floor).clamp(min=1.0))
+    return cache[key]
+
+
+def _unweighted_rmsnorm_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+            return inkling2_unweighted_rmsnorm(hidden_states, self.eps)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if attn_output.is_cuda and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+            gate_logits = self.gate_proj(hidden_states)
+            return self.linear(inkling2_sigmoid_gate_mul(attn_output, gate_logits))
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.ndim >= 2 and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+            return inkling2_l2_clip(hidden_states, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.ndim >= 2 and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+            return inkling2_l2_clip(hidden_states, self.threshold, scale=self.scale)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and hidden_states.ndim >= 2 and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+            tau = _cached_log_scale_tau(
+                position_ids, self.log_scale.log_scaling_alpha, self.log_scale.log_scaling_n_floor
+            )
+            return inkling2_l2_clip(hidden_states, self.l2_clip.threshold, scale=self.scale, tau=tau)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _experts_forward(upstream):
+    """Fused Triton gather + grouped_mm + fused weighted combine on single-GPU CUDA bf16/fp16."""
+
+    def forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and not getattr(self, "_is_expert_parallel", False)
+            and not getattr(self, "has_bias", False)
+            and not getattr(self, "has_post_expert_norm", False)
+            and not getattr(self, "is_transposed", False)
+            and getattr(self, "has_gate", True)
+            and getattr(self.config, "_experts_implementation", "grouped_mm") in (None, "grouped_mm")
+            and env_flag("HALO_INKLING2_TRITON_MOE", default=True)
+        ):
+            return inkling2_grouped_moe_forward(
+                hidden_states,
+                top_k_index,
+                top_k_weights,
+                self.gate_up_proj,
+                self.down_proj,
+                self._apply_gate,
+                self.num_experts,
+            )
+        return upstream(self, hidden_states, top_k_index, top_k_weights)
+
+    return forward
 
 
 def _softcapped_swiglu_forward(upstream):
@@ -271,12 +389,24 @@ def _relative_position_bias_forward(upstream):
 
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
-    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Also materializes
+    deferred looped-layer messages inside the checkpoint boundary when checkpointed."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
+        msg_mod = kwargs.pop("_deferred_msg_mod", None)
+        if msg_mod is not None:
+            loop_idx = kwargs.pop("_deferred_loop_idx")
+            hidden_states, block_states, prev_blocks, prev_hidden = args[:4]
+            prev_defer = getattr(msg_mod, _DEFER_MSG_ATTR, False)
+            setattr(msg_mod, _DEFER_MSG_ATTR, False)
+            try:
+                messages = msg_mod(prev_blocks, prev_hidden, loop_idx)
+            finally:
+                setattr(msg_mod, _DEFER_MSG_ATTR, prev_defer)
+            args = (hidden_states, block_states, messages, *args[4:])
+
         attention = self.self_attn
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -297,6 +427,46 @@ def _decoder_layer_forward(upstream):
                 convolution.document_positions = None
 
     return forward
+
+
+def _loop_text_model_forward(upstream):
+    """Defers ``message_input`` into each looped layer's checkpoint boundary during gradient-checkpointed training."""
+
+    @functools.wraps(upstream)
+    def forward(self, *args, **kwargs):
+        defer = (
+            self.gradient_checkpointing
+            and self.training
+            and torch.is_grad_enabled()
+            and kwargs.get("cache") is None
+            and kwargs.get("past_key_values") is None
+            and env_flag("HALO_INKLING2_CHECKPOINT_MESSAGES", default=True)
+        )
+        if not defer:
+            return upstream(self, *args, **kwargs)
+        setattr(self.message_input, _DEFER_MSG_ATTR, True)
+        try:
+            return upstream(self, *args, **kwargs)
+        finally:
+            setattr(self.message_input, _DEFER_MSG_ATTR, False)
+
+    return forward
+
+
+def _loop_layer_call(upstream_call):
+    """Unpacks a deferred message handle into positional tensor args before ``GradientCheckpointingLayer.__call__``
+    so both reentrant and non-reentrant checkpoints track gradients through ``previous_block_states`` and
+    ``previous_hidden_states``."""
+
+    @functools.wraps(upstream_call)
+    def __call__(self, *args, **kwargs):
+        if len(args) >= 3 and getattr(args[2], _DEFERRED_MSG_ATTR, None) is not None:
+            msg_mod, prev_blocks, prev_hidden, loop_idx = getattr(args[2], _DEFERRED_MSG_ATTR)
+            args = (args[0], args[1], prev_blocks, prev_hidden, *args[3:])
+            kwargs = {**kwargs, "_deferred_msg_mod": msg_mod, "_deferred_loop_idx": loop_idx}
+        return upstream_call(self, *args, **kwargs)
+
+    return __call__
 
 
 def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[int, torch.Tensor], ...]:
@@ -347,12 +517,23 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 
 
 def _short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
-    one document runs the upstream forward."""
+    """On CUDA without a KV cache, runs the fused ``[B, S, H]`` Triton causal convolution (with native packed-doc and
+    padding support). On CPU or with a KV cache, runs the upstream forward or packed-doc subtraction."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if (
+            hidden_states.is_cuda
+            and cache is None
+            and self.conv1d.bias is None
+            and kwargs.get("seq_idx") is None
+            and env_flag("HALO_INKLING2_TRITON_OPS", default=True)
+        ):
+            pos = self.document_positions if taps else None
+            return inkling2_short_conv(
+                hidden_states, self.conv1d.weight.squeeze(1), position_ids=pos, conv_mask=conv_mask
+            )
         if not taps:
             return upstream(
                 self,
@@ -379,12 +560,24 @@ def _short_convolution_forward(upstream):
 
 
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """On CUDA without a KV cache, runs the fused ``[B, S, H]`` Triton dynamic causal convolution (eliminating the
+    ``[B, S, H, K]`` unfolded fp32 tensor). On CPU or with a KV cache, runs the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if (
+            hidden_states.is_cuda
+            and cache is None
+            and kwargs.get("seq_idx") is None
+            and env_flag("HALO_INKLING2_TRITON_OPS", default=True)
+        ):
+            batch_size, seq_len, _ = hidden_states.shape
+            dyn_w = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, self.conv_kernel_size)
+            pos = self.document_positions if taps else None
+            return inkling2_dynamic_short_conv(
+                hidden_states, self.static_weight, dyn_w, position_ids=pos, conv_mask=conv_mask
+            )
         if not taps:
             return upstream(
                 self,
@@ -465,6 +658,17 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     swiglu = cls("SoftcappedSwiGLU")
     patch_layer_forward(swiglu, _softcapped_swiglu_forward(swiglu.forward))
+    for opt_name, wrapper in (
+        ("UnweightedRMSNorm", _unweighted_rmsnorm_forward),
+        ("GatedOutputProjection", _gated_output_projection_forward),
+        ("L2Clip", _l2_clip_forward),
+        ("ScaledL2Clip", _scaled_l2_clip_forward),
+        ("LogScaledL2Clip", _log_scaled_l2_clip_forward),
+        ("Experts", _experts_forward),
+    ):
+        target = getattr(modeling, f"{prefix}{opt_name}", None)
+        if target is not None:
+            patch_layer_forward(target, wrapper(target.forward))
     output_cls = cls("CausalLMOutputWithPast")
     for lm_name, is_mm in (("ForCausalLM", False), ("ForConditionalGeneration", True)):
         lm_cls = cls(lm_name)
@@ -494,6 +698,11 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
+        text_model = inkling2_loop_modeling.Inkling2LoopTextModel
+        patch_layer_forward(text_model, _loop_text_model_forward(text_model.forward))
+        for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
+            loop_cls = getattr(inkling2_loop_modeling, f"Inkling2Loop{name}")
+            loop_cls.__call__ = _loop_layer_call(loop_cls.__call__)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
