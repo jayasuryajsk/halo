@@ -42,12 +42,12 @@ except (ImportError, RuntimeError):  # pragma: no cover
 
 
 def rsi_version() -> int:
-    """Return active FuSE RSI kernel generation: 0 (v0), 1 (v1), or 2 (v2)."""
+    """Return active FuSE RSI kernel generation: 0 (v0), 1 (v1, default), or 2 (v2)."""
     if os.environ.get("FUSE_DISABLE_TRITON") == "1":
         return 0
     if triton is None or not torch.cuda.is_available():
         return 0
-    raw = os.environ.get("FUSE_RSI_KERNELS", "2").strip()
+    raw = os.environ.get("FUSE_RSI_KERNELS", "1").strip()
     try:
         return max(0, int(raw))
     except ValueError:
