@@ -77,8 +77,8 @@ def benchmark_fuse_v0() -> dict[str, Any]:
         elif prob.problem_id == "fuse_rsi_03_adafactor_apply_2d" and fuse_tk.available():
             param, grad, vr, vc, scale = args
             fuse_v0_ms = _bench_cuda(
-                lambda p, g, r, c, sc: fuse_tk.apply_factored_update(
-                    p, g, r, c, sc, 0.9999, 1.0, 1e-4, 1e-8, round_bf16=False, stochastic=False
+                lambda p, g, r, c, sc: fuse_tk.apply_factored_update_(
+                    p, g, r, c, sc, 1e-4, 1.0, 0.0, 1e-8, stochastic=False
                 ),
                 (param, grad, vr, vc, scale),
             )
