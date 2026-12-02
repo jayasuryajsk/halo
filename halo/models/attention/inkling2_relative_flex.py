@@ -26,6 +26,7 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 _DOC_IDS_ATTR = "_inkling2_triton_doc_ids"
+_RESTARTS_ATTR = "_inkling2_restarts"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -65,13 +66,21 @@ class _WarmupCall(NamedTuple):
 
 
 def _cached_doc_ids(position_ids: torch.Tensor, batch: int) -> torch.Tensor | None:
-    """``[batch, seq]`` int32 document IDs when ``position_ids`` restarts mid-row, else ``None``."""
+    """``[batch, seq]`` int32 document IDs. For short/medium CUDA batches (<8192 tokens) computes directly on GPU
+    with zero GPU->CPU ``.any()`` sync (avoiding pipeline stalls); for long/CPU inputs checks ``_inkling2_restarts``."""
     cache = getattr(position_ids, _DOC_IDS_ATTR, None)
     if cache is None:
         cache = {}
         setattr(position_ids, _DOC_IDS_ATTR, cache)
     if batch not in cache:
-        if position_ids.shape[-1] > 1 and bool((position_ids[..., 1:] == 0).any()):
+        restarts = getattr(position_ids, _RESTARTS_ATTR, None)
+        if restarts is None:
+            if position_ids.is_cuda and batch * position_ids.shape[-1] < 8192:
+                restarts = position_ids.shape[-1] > 1
+            else:
+                restarts = position_ids.shape[-1] > 1 and bool((position_ids[..., 1:] == 0).any())
+                setattr(position_ids, _RESTARTS_ATTR, restarts)
+        if restarts:
             cache[batch] = (position_ids.expand(batch, -1) == 0).to(torch.int32).cumsum(dim=-1).contiguous()
         else:
             cache[batch] = None
