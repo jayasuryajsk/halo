@@ -93,7 +93,14 @@ class ShardedAdafactor:
         return float(self.stats_tensor(key, g))
 
     @torch.no_grad()
-    def stats_tensor(self, key: PieceKey, g: torch.Tensor) -> torch.Tensor:
+    def stats_tensor(
+        self,
+        key: PieceKey,
+        g: torch.Tensor,
+        *,
+        grad_scale: float = 1.0,
+        precomputed_rc: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Like :meth:`stats` but returns a float64 scalar on ``g``'s device, so
         callers can batch the host transfer (one sync per layer, not per piece)."""
         state = self.state.get(key)
@@ -106,23 +113,33 @@ class ShardedAdafactor:
             vr, vc = state["vr"], state["vc"]
             if self._triton(g) and rsi_kernels.enabled() and vr.is_contiguous() and vc.is_contiguous():
                 gc = g.contiguous()
-                rsi_kernels.update_vr_vc_ema_(gc, vr, vc, beta2, eps)
-                return rsi_kernels.normalized_square_sum_rsi(gc, vr, vc, eps).double()
+                if precomputed_rc is not None:
+                    raw_mr, raw_mc = precomputed_rc
+                    gs2 = float(grad_scale) * float(grad_scale)
+                    vr.mul_(beta2).add_(raw_mr, alpha=(1.0 - beta2) * gs2).add_((1.0 - beta2) * eps)
+                    vc.mul_(beta2).add_(raw_mc, alpha=(1.0 - beta2) * gs2).add_((1.0 - beta2) * eps)
+                else:
+                    rsi_kernels.update_vr_vc_ema_(gc, vr, vc, beta2, eps, grad_scale=grad_scale)
+                return rsi_kernels.normalized_square_sum_rsi(gc, vr, vc, eps, grad_scale=grad_scale).double()
             for sl in self._slices(g):
                 g2 = g[sl].to(dtype=torch.float32, copy=True)
+                if grad_scale != 1.0:
+                    g2.mul_(grad_scale)
                 g2.square_().add_(eps)
                 vr[sl].mul_(beta2).add_(g2.mean(dim=-1), alpha=1 - beta2)
                 vc[sl].mul_(beta2).add_(g2.mean(dim=-2), alpha=1 - beta2)
                 del g2
-            if self._triton(g):
+            if self._triton(g) and grad_scale == 1.0:
                 return triton_kernels.normalized_square_sum(g.contiguous(), vr, vc, eps).double()
             total = torch.zeros((), dtype=torch.float64, device=g.device)
             for sl in self._slices(g):
-                u = g[sl].float() / self._denom(vr[sl], vc[sl])
+                gs = g[sl].float() if grad_scale == 1.0 else g[sl].float().mul_(grad_scale)
+                u = gs / self._denom(vr[sl], vc[sl])
                 total += u.double().square().sum()
             return total
-        v = state["v"].mul_(beta2).add_(g.float().square().add_(eps), alpha=1 - beta2)
-        return (g.float() / (v.sqrt() + eps)).double().square().sum()
+        gf = g.float() if grad_scale == 1.0 else g.float().mul_(grad_scale)
+        v = state["v"].mul_(beta2).add_(gf.square().add_(eps), alpha=1 - beta2)
+        return (gf / (v.sqrt() + eps)).double().square().sum()
 
     @torch.no_grad()
     def stats_tensor_sparse(
@@ -224,33 +241,46 @@ class ShardedAdafactor:
 
     @torch.no_grad()
     def apply(self, key: PieceKey, p: torch.Tensor, g: torch.Tensor, scale: float,
-              lr: float | None = None) -> None:
+              lr: float | None = None, *, grad_scale: float = 1.0) -> None:
         """Apply the update for one piece to parameter view ``p`` in place."""
         lr = self.lr if lr is None else lr
         state = self.state[key]
         sr = self.stochastic_rounding and p.dtype == torch.bfloat16
         if g.ndim >= 2 and self._triton(g) and p.is_contiguous():
-            scale_t = torch.full((), scale, dtype=torch.float32, device=g.device)  # no host sync
             gc = g.contiguous()
             if (
-                rsi_kernels.rsi_version() >= 2
+                rsi_kernels.rsi_version() >= 3
                 and state["vr"].is_contiguous()
                 and state["vc"].is_contiguous()
-                and rsi_kernels.apply_factored_update_rsi_v2_(
-                    p, gc, state["vr"], state["vc"], scale_t,
+                and rsi_kernels.apply_factored_update_rsi_v3_(
+                    p, gc, state["vr"], state["vc"], scale,
                     lr, self.weight_decay, 0.0, self.eps, stochastic=sr,
+                    grad_scale=grad_scale,
                 )
             ):
                 return
-            triton_kernels.apply_factored_update_(p, gc, state["vr"], state["vc"], scale_t,
-                                                  lr, self.weight_decay, 0.0, self.eps, stochastic=sr)
-            return
+            if grad_scale == 1.0:
+                scale_t = torch.full((), scale, dtype=torch.float32, device=g.device)  # no host sync
+                if (
+                    rsi_kernels.rsi_version() == 2
+                    and state["vr"].is_contiguous()
+                    and state["vc"].is_contiguous()
+                    and rsi_kernels.apply_factored_update_rsi_v2_(
+                        p, gc, state["vr"], state["vc"], scale_t,
+                        lr, self.weight_decay, 0.0, self.eps, stochastic=sr,
+                    )
+                ):
+                    return
+                triton_kernels.apply_factored_update_(p, gc, state["vr"], state["vc"], scale_t,
+                                                      lr, self.weight_decay, 0.0, self.eps, stochastic=sr)
+                return
         if g.ndim >= 2:
+            eff_inv = grad_scale / scale
             for sl in self._slices(g):
-                u = g[sl].float() / self._denom(state["vr"][sl], state["vc"][sl]) / scale
+                u = (g[sl].float() / self._denom(state["vr"][sl], state["vc"][sl])).mul_(eff_inv)
                 self._write(p[sl], u, lr, sr)
         else:
-            u = g.float() / (state["v"].sqrt() + self.eps) / scale
+            u = (g.float() / (state["v"].sqrt() + self.eps)).mul_(grad_scale / scale)
             self._write(p, u, lr, sr)
 
     def _write(self, p: torch.Tensor, u: torch.Tensor, lr: float, sr: bool) -> None:

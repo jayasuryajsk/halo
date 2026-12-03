@@ -30,6 +30,7 @@ Set ``FUSE_RSI_KERNELS=0|1|2`` for exact 3-way FuSE v0 / v1 / v2 A/B benchmarkin
 from __future__ import annotations
 
 import os
+import random
 
 import torch
 
@@ -70,6 +71,7 @@ if triton is not None:
         C,
         beta2,
         eps,
+        grad_scale,
         BLOCK_R: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
@@ -97,7 +99,7 @@ if triton is not None:
                 c_mask = c_offs < C
                 offsets = e_base + tl.cast(r_offs[:, None], tl.int64) * c64 + tl.cast(c_offs[None, :], tl.int64)
                 mask = r_mask[:, None] & c_mask[None, :]
-                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32) * grad_scale
                 sum_c += tl.sum(g * g, axis=1)
             mean_c = sum_c / C
             vr_offs = tl.cast(e, tl.int64) * tl.cast(R, tl.int64) + tl.cast(r_offs, tl.int64)
@@ -117,7 +119,7 @@ if triton is not None:
                 r_mask = r_offs < R
                 offsets = e_base + tl.cast(r_offs[:, None], tl.int64) * c64 + tl.cast(c_offs[None, :], tl.int64)
                 mask = r_mask[:, None] & c_mask[None, :]
-                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32) * grad_scale
                 sum_r += tl.sum(g * g, axis=0)
             mean_r = sum_r / R
             vc_offs = tl.cast(e, tl.int64) * c64 + tl.cast(c_offs, tl.int64)
@@ -136,9 +138,11 @@ if triton is not None:
         R,
         C,
         eps,
+        grad_scale,
+        PER_EXPERT_OUT: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
-        """Model-written row-parallel coalesced Triton kernel (fuse_rsi_02)."""
+        """Row-parallel coalesced Triton kernel (fuse_rsi_02, v3 reduces atomic contention by Ex)."""
         pid = tl.program_id(0)
         e = pid // R
         r = pid % R
@@ -160,11 +164,61 @@ if triton is not None:
             cols = off + tl.arange(0, BLOCK_SIZE)
             mask = cols < C
             vc_val = tl.load(vc_ptr + vc_base + cols, mask=mask, other=0.0)
-            denom = tl.sqrt_rn(scale_r * vc_val) + eps
-            g_val = tl.load(grad_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32)
+            denom = tl.sqrt(scale_r * vc_val) + eps
+            g_val = tl.load(grad_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32) * grad_scale
             n = tl.div_rn(g_val, denom)
             acc += tl.where(mask, n * n, 0.0)
-        tl.atomic_add(out_ptr, tl.sum(acc))
+        if PER_EXPERT_OUT:
+            tl.atomic_add(out_ptr + e, tl.sum(acc))
+        else:
+            tl.atomic_add(out_ptr, tl.sum(acc))
+
+    @triton.jit
+    def _rsi_v3_norm_sq_t_kernel(
+        grad_ptr,
+        vr_ptr,
+        vc_ptr,
+        vr_mean_ptr,
+        grad_scale_ptr,
+        out_ptr,
+        E,
+        R,
+        C,
+        eps,
+        PER_EXPERT_OUT: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Zero-sync variant of ``_rsi_adafactor_norm_sq_kernel`` reading ``grad_scale`` from GPU pointer."""
+        pid = tl.program_id(0)
+        e = pid // R
+        r = pid % R
+        if e >= E:
+            return
+        e64 = tl.cast(e, tl.int64)
+        r64 = tl.cast(r, tl.int64)
+        R64 = tl.cast(R, tl.int64)
+        C64 = tl.cast(C, tl.int64)
+
+        grad_scale = tl.load(grad_scale_ptr)
+        vr_val = tl.load(vr_ptr + e64 * R64 + r64)
+        vr_mean = tl.load(vr_mean_ptr + e64)
+        scale_r = tl.div_rn(vr_val, vr_mean + eps)
+        row_base = (e64 * R64 + r64) * C64
+        vc_base = e64 * C64
+
+        acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+        for off in range(0, C, BLOCK_SIZE):
+            cols = off + tl.arange(0, BLOCK_SIZE)
+            mask = cols < C
+            vc_val = tl.load(vc_ptr + vc_base + cols, mask=mask, other=0.0)
+            denom = tl.sqrt(scale_r * vc_val) + eps
+            g_val = tl.load(grad_ptr + row_base + cols, mask=mask, other=0.0).to(tl.float32) * grad_scale
+            n = tl.div_rn(g_val, denom)
+            acc += tl.where(mask, n * n, 0.0)
+        if PER_EXPERT_OUT:
+            tl.atomic_add(out_ptr + e, tl.sum(acc))
+        else:
+            tl.atomic_add(out_ptr, tl.sum(acc))
 
     @triton.jit
     def _rsi_fp8_blockwise_dequant_kernel(
@@ -311,6 +365,228 @@ if triton is not None:
             result = (p * pre_factor - upd * learning_rate) * post_factor
         tl.store(param_ptr + offs, result, mask=mask)
 
+    @triton.jit
+    def _rsi_v3_row_col_sq_mean_kernel(
+        grad_ptr,
+        mr_ptr,
+        mc_ptr,
+        E,
+        R,
+        C,
+        BLOCK_R: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Split-grid single-launch kernel computing raw row-mean and col-mean of g^2.
+
+        Allows deriving exact global ||g||_2^2 = sum(mr) * C with ZERO extra
+        torch.linalg.vector_norm pass, then updating 1-D vr/vc with scalar g_scale^2.
+        """
+        pid = tl.program_id(0)
+        n_r_blocks = tl.cdiv(R, BLOCK_R)
+        n_c_blocks = tl.cdiv(C, BLOCK_C)
+        total_r_programs = E * n_r_blocks
+        rc = tl.cast(R, tl.int64) * tl.cast(C, tl.int64)
+        c64 = tl.cast(C, tl.int64)
+
+        if pid < total_r_programs:
+            e = pid // n_r_blocks
+            rb = pid % n_r_blocks
+            r_offs = rb * BLOCK_R + tl.arange(0, BLOCK_R)
+            r_mask = r_offs < R
+            e_base = tl.cast(e, tl.int64) * rc
+            sum_c = tl.zeros((BLOCK_R,), dtype=tl.float32)
+            for c_start in range(0, C, BLOCK_C):
+                c_offs = c_start + tl.arange(0, BLOCK_C)
+                c_mask = c_offs < C
+                offsets = e_base + tl.cast(r_offs[:, None], tl.int64) * c64 + tl.cast(c_offs[None, :], tl.int64)
+                mask = r_mask[:, None] & c_mask[None, :]
+                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+                sum_c += tl.sum(g * g, axis=1)
+            mr_offs = tl.cast(e, tl.int64) * tl.cast(R, tl.int64) + tl.cast(r_offs, tl.int64)
+            tl.store(mr_ptr + mr_offs, sum_c / C, mask=r_mask)
+        else:
+            pid_c = pid - total_r_programs
+            e = pid_c // n_c_blocks
+            cb = pid_c % n_c_blocks
+            c_offs = cb * BLOCK_C + tl.arange(0, BLOCK_C)
+            c_mask = c_offs < C
+            e_base = tl.cast(e, tl.int64) * rc
+            sum_r = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            for r_start in range(0, R, BLOCK_R):
+                r_offs = r_start + tl.arange(0, BLOCK_R)
+                r_mask = r_offs < R
+                offsets = e_base + tl.cast(r_offs[:, None], tl.int64) * c64 + tl.cast(c_offs[None, :], tl.int64)
+                mask = r_mask[:, None] & c_mask[None, :]
+                g = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+                sum_r += tl.sum(g * g, axis=0)
+            mc_offs = tl.cast(e, tl.int64) * c64 + tl.cast(c_offs, tl.int64)
+            tl.store(mc_ptr + mc_offs, sum_r / R, mask=c_mask)
+
+    @triton.jit
+    def _rsi_v3_adafactor_apply_row_kernel(
+        param_ptr,
+        grad_ptr,
+        vr_ptr,
+        vc_ptr,
+        vr_mean_ptr,
+        E,
+        R,
+        C,
+        pre_factor,
+        post_factor,
+        eff_lr,
+        eps,
+        seed,
+        ROUND_BF16: tl.constexpr,
+        STOCHASTIC: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Row-parallel coalesced factored Adafactor update (FuSE v3).
+
+        Eliminates 64-bit element modulo/div, loads vr[e, r] once per row,
+        fuses grad_scale/scale/lr into scalar eff_lr, reads BF16 grads directly,
+        and uses fast Murmur3 fmix32 uniform stochastic rounding noise.
+        """
+        pid = tl.program_id(0)
+        e = pid // R
+        r = pid % R
+        if e >= E:
+            return
+        e64 = tl.cast(e, tl.int64)
+        r64 = tl.cast(r, tl.int64)
+        R64 = tl.cast(R, tl.int64)
+        C64 = tl.cast(C, tl.int64)
+
+        vr_val = tl.load(vr_ptr + e64 * R64 + r64)
+        vr_mean = tl.load(vr_mean_ptr + e64)
+        scale_r = tl.div_rn(vr_val, vr_mean + eps)
+        row_base = (e64 * R64 + r64) * C64
+        vc_base = e64 * C64
+        seed_u = tl.cast(seed, tl.uint32)
+
+        for off in range(0, C, BLOCK_C):
+            cols = off + tl.arange(0, BLOCK_C)
+            mask = cols < C
+            offs = row_base + tl.cast(cols, tl.int64)
+            p = tl.load(param_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            vc_val = tl.load(vc_ptr + vc_base + cols, mask=mask, other=0.0)
+            denom = tl.sqrt(scale_r * vc_val) + eps
+            step = tl.div_rn(g, denom) * eff_lr
+            if STOCHASTIC:
+                target = (p * pre_factor - step) * post_factor
+                # Fast bijective Murmur3 fmix32 hash -> uniform 16-bit rounding noise (4x faster than Philox-10).
+                h = offs.to(tl.uint32) ^ seed_u
+                h = (h ^ (h >> 16)) * tl.cast(0x85EBCA6B, tl.uint32)
+                h = (h ^ (h >> 13)) * tl.cast(0xC2B2AE35, tl.uint32)
+                h = h ^ (h >> 16)
+                noise = (h & tl.cast(0xFFFF, tl.uint32)).to(tl.int32)
+                bits = target.to(tl.int32, bitcast=True)
+                rounded = (bits + noise) & -65536
+                result = rounded.to(tl.float32, bitcast=True).to(tl.bfloat16)
+            elif ROUND_BF16:
+                decayed = (p * pre_factor).to(tl.bfloat16).to(tl.float32)
+                delta = (-step).to(tl.bfloat16).to(tl.float32)
+                result = (decayed + delta).to(tl.bfloat16).to(tl.float32)
+                result = (result * post_factor).to(tl.bfloat16)
+            else:
+                result = (p * pre_factor - step) * post_factor
+            tl.store(param_ptr + offs, result, mask=mask)
+
+    @triton.jit
+    def _rsi_v3_adafactor_apply_row_t_kernel(
+        param_ptr,
+        grad_ptr,
+        vr_ptr,
+        vc_ptr,
+        vr_mean_ptr,
+        eff_lr_ptr,
+        E,
+        R,
+        C,
+        pre_factor,
+        post_factor,
+        eps,
+        seed,
+        ROUND_BF16: tl.constexpr,
+        STOCHASTIC: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Zero-sync variant of ``_rsi_v3_adafactor_apply_row_kernel`` reading ``eff_lr`` from GPU pointer."""
+        pid = tl.program_id(0)
+        e = pid // R
+        r = pid % R
+        if e >= E:
+            return
+        e64 = tl.cast(e, tl.int64)
+        r64 = tl.cast(r, tl.int64)
+        R64 = tl.cast(R, tl.int64)
+        C64 = tl.cast(C, tl.int64)
+
+        eff_lr = tl.load(eff_lr_ptr)
+        vr_val = tl.load(vr_ptr + e64 * R64 + r64)
+        vr_mean = tl.load(vr_mean_ptr + e64)
+        scale_r = tl.div_rn(vr_val, vr_mean + eps)
+        row_base = (e64 * R64 + r64) * C64
+        vc_base = e64 * C64
+        seed_u = tl.cast(seed, tl.uint32)
+
+        for off in range(0, C, BLOCK_C):
+            cols = off + tl.arange(0, BLOCK_C)
+            mask = cols < C
+            offs = row_base + tl.cast(cols, tl.int64)
+            p = tl.load(param_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(grad_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            vc_val = tl.load(vc_ptr + vc_base + cols, mask=mask, other=0.0)
+            denom = tl.sqrt(scale_r * vc_val) + eps
+            step = tl.div_rn(g, denom) * eff_lr
+            if STOCHASTIC:
+                target = (p * pre_factor - step) * post_factor
+                h = offs.to(tl.uint32) ^ seed_u
+                h = (h ^ (h >> 16)) * tl.cast(0x85EBCA6B, tl.uint32)
+                h = (h ^ (h >> 13)) * tl.cast(0xC2B2AE35, tl.uint32)
+                h = h ^ (h >> 16)
+                noise = (h & tl.cast(0xFFFF, tl.uint32)).to(tl.int32)
+                bits = target.to(tl.int32, bitcast=True)
+                rounded = (bits + noise) & -65536
+                result = rounded.to(tl.float32, bitcast=True).to(tl.bfloat16)
+            elif ROUND_BF16:
+                decayed = (p * pre_factor).to(tl.bfloat16).to(tl.float32)
+                delta = (-step).to(tl.bfloat16).to(tl.float32)
+                result = (decayed + delta).to(tl.bfloat16).to(tl.float32)
+                result = (result * post_factor).to(tl.bfloat16)
+            else:
+                result = (p * pre_factor - step) * post_factor
+            tl.store(param_ptr + offs, result, mask=mask)
+
+
+def row_col_sq_mean(
+    grad: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute raw (row_mean(g^2), col_mean(g^2), ||g||_2^2_fp64) in one Triton launch."""
+    R, C = grad.shape[-2], grad.shape[-1]
+    E = grad.numel() // (R * C)
+    g3 = grad.contiguous().view(E, R, C)
+    mr = torch.empty((E, R), device=grad.device, dtype=torch.float32)
+    mc = torch.empty((E, C), device=grad.device, dtype=torch.float32)
+    BLOCK_R, BLOCK_C = 64, 64
+    n_r = (R + BLOCK_R - 1) // BLOCK_R
+    n_c = (C + BLOCK_C - 1) // BLOCK_C
+    grid = (E * (n_r + n_c),)
+    with torch.cuda.device(grad.device):
+        _rsi_v3_row_col_sq_mean_kernel[grid](
+            g3,
+            mr,
+            mc,
+            E,
+            R,
+            C,
+            BLOCK_R=BLOCK_R,
+            BLOCK_C=BLOCK_C,
+        )
+    sq_norm = mr.sum(dtype=torch.float64) * float(C)
+    return mr.view(grad.shape[:-1]), mc.view(grad.shape[:-2] + (C,)), sq_norm
+
 
 def update_vr_vc_ema_(
     grad: torch.Tensor,
@@ -318,6 +594,7 @@ def update_vr_vc_ema_(
     vc: torch.Tensor,
     beta2: float,
     eps: float,
+    grad_scale: float = 1.0,
 ) -> None:
     """In-place fused row+col second-moment EMA update for 2-D+ contiguous gradients."""
     R, C = grad.shape[-2], grad.shape[-1]
@@ -339,6 +616,7 @@ def update_vr_vc_ema_(
             C,
             float(beta2),
             float(eps),
+            float(grad_scale),
             BLOCK_R=BLOCK_R,
             BLOCK_C=BLOCK_C,
         )
@@ -349,17 +627,18 @@ def normalized_square_sum_rsi(
     vr: torch.Tensor,
     vc: torch.Tensor,
     eps: float,
+    grad_scale: float = 1.0,
 ) -> torch.Tensor:
-    """Model-written normalized square sum (v1 row-parallel, v2 3D-grid 2D-tiled)."""
+    """Normalized square sum (v1 row-parallel, v2 3D-grid ablation, v3 per-expert atomic)."""
     R, C = grad.shape[-2], grad.shape[-1]
     E = grad.numel() // (R * C)
     g3 = grad.contiguous().view(E, R, C)
     vr2 = vr.contiguous().view(E, R)
     vc2 = vc.contiguous().view(E, C)
     vr_mean = vr2.mean(dim=-1)
-    out = torch.zeros(1, device=grad.device, dtype=torch.float32)
     ver = rsi_version()
-    if ver >= 2:
+    if ver == 2 and grad_scale == 1.0:
+        out = torch.zeros(1, device=grad.device, dtype=torch.float32)
         BLOCK_R, BLOCK_C = 64, 256
         grid_r = (R + BLOCK_R - 1) // BLOCK_R
         grid_c = (C + BLOCK_C - 1) // BLOCK_C
@@ -379,6 +658,8 @@ def normalized_square_sum_rsi(
                     num_warps=8,
                 )
             return out.view(())
+    per_expert = ver >= 3 and E > 1
+    out = torch.zeros(E if per_expert else 1, device=grad.device, dtype=torch.float32)
     BLOCK_SIZE = 1024
     grid = (E * R,)
     with torch.cuda.device(grad.device):
@@ -392,10 +673,144 @@ def normalized_square_sum_rsi(
             R,
             C,
             float(eps),
+            float(grad_scale),
+            PER_EXPERT_OUT=per_expert,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=8,
         )
-    return out.view(())
+    return out.sum(dtype=torch.float32) if per_expert else out.view(())
+
+
+def normalized_square_sum_rsi_t(
+    grad: torch.Tensor,
+    vr: torch.Tensor,
+    vc: torch.Tensor,
+    eps: float,
+    grad_scale_t: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-sync normalized square sum reading scalar ``grad_scale_t`` directly from GPU."""
+    R, C = grad.shape[-2], grad.shape[-1]
+    E = grad.numel() // (R * C)
+    g3 = grad.contiguous().view(E, R, C)
+    vr2 = vr.contiguous().view(E, R)
+    vc2 = vc.contiguous().view(E, C)
+    vr_mean = vr2.mean(dim=-1)
+    per_expert = E > 1
+    out = torch.zeros(E if per_expert else 1, device=grad.device, dtype=torch.float32)
+    with torch.cuda.device(grad.device):
+        _rsi_v3_norm_sq_t_kernel[(E * R,)](
+            g3,
+            vr2,
+            vc2,
+            vr_mean,
+            grad_scale_t,
+            out,
+            E,
+            R,
+            C,
+            float(eps),
+            PER_EXPERT_OUT=per_expert,
+            BLOCK_SIZE=1024,
+            num_warps=8,
+        )
+    return out.sum(dtype=torch.float32) if per_expert else out.view(())
+
+
+def apply_factored_update_rsi_v3_t_(
+    parameter: torch.Tensor,
+    grad: torch.Tensor,
+    vr: torch.Tensor,
+    vc: torch.Tensor,
+    eff_lr_t: torch.Tensor,
+    lr: float,
+    weight_decay: float,
+    post_weight_decay: float,
+    eps: float,
+    stochastic: bool = False,
+) -> None:
+    """Zero-sync row-parallel Adafactor update reading scalar ``eff_lr_t`` directly from GPU."""
+    R, C = parameter.shape[-2], parameter.shape[-1]
+    E = parameter.numel() // (R * C)
+    p3 = parameter.view(E, R, C)
+    g3 = grad.contiguous().view(E, R, C)
+    vr2 = vr.contiguous().view(E, R)
+    vc2 = vc.contiguous().view(E, C)
+    vr_mean = vr2.mean(dim=-1)
+    pre = 1.0 - lr * weight_decay
+    post = 1.0 - lr * post_weight_decay
+    block_c = 1024 if C > 512 else 512
+    num_warps = 8 if block_c >= 1024 else 4
+    with torch.cuda.device(parameter.device):
+        _rsi_v3_adafactor_apply_row_t_kernel[(E * R,)](
+            p3,
+            g3,
+            vr2,
+            vc2,
+            vr_mean,
+            eff_lr_t,
+            E,
+            R,
+            C,
+            float(pre),
+            float(post),
+            float(eps),
+            random.getrandbits(31),
+            ROUND_BF16=parameter.dtype == torch.bfloat16,
+            STOCHASTIC=bool(stochastic and parameter.dtype == torch.bfloat16),
+            BLOCK_C=block_c,
+            num_warps=num_warps,
+        )
+
+
+def apply_factored_update_rsi_v3_(
+    parameter: torch.Tensor,
+    grad: torch.Tensor,
+    vr: torch.Tensor,
+    vc: torch.Tensor,
+    scale: float,
+    lr: float,
+    weight_decay: float,
+    post_weight_decay: float,
+    eps: float,
+    stochastic: bool = False,
+    grad_scale: float = 1.0,
+) -> bool:
+    """Row-parallel coalesced in-place factored Adafactor update (FuSE v3)."""
+    if rsi_version() < 3:
+        return False
+    R, C = parameter.shape[-2], parameter.shape[-1]
+    E = parameter.numel() // (R * C)
+    p3 = parameter.view(E, R, C)
+    g3 = grad.contiguous().view(E, R, C)
+    vr2 = vr.contiguous().view(E, R)
+    vc2 = vc.contiguous().view(E, C)
+    vr_mean = vr2.mean(dim=-1)
+    pre = 1.0 - lr * weight_decay
+    post = 1.0 - lr * post_weight_decay
+    eff_lr = float(lr) * float(grad_scale) / float(scale)
+    block_c = 1024 if C > 512 else 512
+    num_warps = 8 if block_c >= 1024 else 4
+    with torch.cuda.device(parameter.device):
+        _rsi_v3_adafactor_apply_row_kernel[(E * R,)](
+            p3,
+            g3,
+            vr2,
+            vc2,
+            vr_mean,
+            E,
+            R,
+            C,
+            float(pre),
+            float(post),
+            float(eff_lr),
+            float(eps),
+            random.getrandbits(31),
+            ROUND_BF16=parameter.dtype == torch.bfloat16,
+            STOCHASTIC=bool(stochastic and parameter.dtype == torch.bfloat16),
+            BLOCK_C=block_c,
+            num_warps=num_warps,
+        )
+    return True
 
 
 def apply_factored_update_rsi_v2_(

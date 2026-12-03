@@ -84,6 +84,55 @@ def _softcapped_swiglu_bwd_kernel(
     tl.store(dup_ptr + row * stride_du_row + cols, du, mask=mask)
 
 
+@triton.jit
+def _softcapped_swiglu_bwd_with_act_kernel(
+    dout_ptr,
+    gate_ptr,
+    up_ptr,
+    dgate_ptr,
+    dup_ptr,
+    act_ptr,
+    stride_do_row,
+    stride_g_row,
+    stride_u_row,
+    stride_dg_row,
+    stride_du_row,
+    stride_act_row,
+    n_cols,
+    gate_cap: tl.constexpr,
+    up_cap: tl.constexpr,
+    inv_gate_cap: tl.constexpr,
+    inv_up_cap: tl.constexpr,
+    block_cols: tl.constexpr,
+):
+    """Fused SoftcappedSwiGLU backward that also writes recomputed forward ``act``
+    for zero extra HBM reads (eliminates saving ``activated`` across backward)."""
+    row = tl.program_id(0)
+    col_block = tl.program_id(1)
+    cols = col_block * block_cols + tl.arange(0, block_cols)
+    mask = cols < n_cols
+
+    dy = tl.load(dout_ptr + row * stride_do_row + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(gate_ptr + row * stride_g_row + cols, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(up_ptr + row * stride_u_row + cols, mask=mask, other=0.0).to(tl.float32)
+
+    tg = tl.extra.cuda.libdevice.tanh(g * inv_gate_cap)
+    tu = tl.extra.cuda.libdevice.tanh(u * inv_up_cap)
+    sig = tl.sigmoid(g)
+
+    gs = gate_cap * tg
+    us = up_cap * tu
+    gs_sig = gs * sig
+    act = gs_sig * us
+    d_gs_sig = (1.0 - tg * tg) * sig + gs_sig * (1.0 - sig)
+    dg = dy * us * d_gs_sig
+    du = dy * gs_sig * (1.0 - tu * tu)
+
+    tl.store(dgate_ptr + row * stride_dg_row + cols, dg, mask=mask)
+    tl.store(dup_ptr + row * stride_du_row + cols, du, mask=mask)
+    tl.store(act_ptr + row * stride_act_row + cols, act, mask=mask)
+
+
 def _as_2d_row_strided(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
     """Return a 2D ``[rows, cols]`` view with contiguous last dimension and its row stride."""
     if tensor.ndim == 2 and tensor.stride(1) == 1:

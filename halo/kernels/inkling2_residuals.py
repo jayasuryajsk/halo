@@ -12,7 +12,7 @@ import triton.language as tl
 
 _BLOCK_H_1Q = 1024
 _BLOCK_H_MQ = 512
-_DQ_CHUNKS = 64
+_DQ_CHUNKS = 256
 
 
 @triton.jit
@@ -375,6 +375,7 @@ def _block_attn_res_bwd_dq_kernel(
     k_blocks,
     m_blocks,
     n_queries: tl.constexpr,
+    q_pad: tl.constexpr,
     hidden_size: tl.constexpr,
     inv_sqrt_h: tl.constexpr,
     n_chunks,
@@ -389,12 +390,12 @@ def _block_attn_res_bwd_dq_kernel(
     t_start = chunk_id * chunk_size
     t_end = tl.minimum(n_tokens, t_start + chunk_size)
 
-    for q in tl.static_range(n_queries):
+    if n_queries == 1:
         acc = tl.zeros((block_h,), dtype=tl.float32)
         for t in range(t_start, t_end):
             for m in range(m_blocks):
                 ir = tl.load(inv_rms_ptr + t * m_blocks + m)
-                ds = tl.load(ds_ptr + (t * m_blocks + m) * n_queries + q)
+                ds = tl.load(ds_ptr + t * m_blocks + m)
                 if m < k_blocks:
                     x = tl.load(
                         blocks_ptr + t * stride_bt + m * stride_bm + offs * stride_bh, mask=mask, other=0.0
@@ -403,9 +404,31 @@ def _block_attn_res_bwd_dq_kernel(
                     x = tl.load(partial_ptr + t * stride_pt + offs * stride_ph, mask=mask, other=0.0).to(tl.float32)
                 acc += (ds * ir * inv_sqrt_h) * x
         tl.store(
-            dq_partial_ptr + (chunk_id * n_queries + q) * hidden_size + offs,
+            dq_partial_ptr + chunk_id * hidden_size + offs,
             acc,
             mask=mask,
+        )
+    else:
+        q_offs = tl.arange(0, q_pad)
+        q_mask = q_offs < n_queries
+        acc = tl.zeros((q_pad, block_h), dtype=tl.float32)
+        for t in range(t_start, t_end):
+            for m in range(m_blocks):
+                ir = tl.load(inv_rms_ptr + t * m_blocks + m) * inv_sqrt_h
+                ds_q = tl.load(
+                    ds_ptr + (t * m_blocks + m) * n_queries + q_offs, mask=q_mask, other=0.0
+                )
+                if m < k_blocks:
+                    x = tl.load(
+                        blocks_ptr + t * stride_bt + m * stride_bm + offs * stride_bh, mask=mask, other=0.0
+                    ).to(tl.float32)
+                else:
+                    x = tl.load(partial_ptr + t * stride_pt + offs * stride_ph, mask=mask, other=0.0).to(tl.float32)
+                acc += (ds_q * ir)[:, None] * x[None, :]
+        tl.store(
+            dq_partial_ptr + (chunk_id * n_queries + q_offs[:, None]) * hidden_size + offs[None, :],
+            acc,
+            mask=q_mask[:, None] & mask[None, :],
         )
 
 
@@ -534,8 +557,9 @@ class _BlockAttnResFn(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             if n_tokens > 0:
                 n_chunks = min(_DQ_CHUNKS, n_tokens)
+                dq_block_h = _BLOCK_H_1Q if n_queries == 1 else _BLOCK_H_MQ
                 dq_partial = torch.empty((n_chunks, n_queries, hidden_size), device=b_flat.device, dtype=torch.float32)
-                grid_dq = (n_chunks, triton.cdiv(hidden_size, _BLOCK_H_1Q))
+                grid_dq = (n_chunks, triton.cdiv(hidden_size, dq_block_h))
                 _block_attn_res_bwd_dq_kernel[grid_dq](
                     b_flat,
                     p_flat,
@@ -551,10 +575,11 @@ class _BlockAttnResFn(torch.autograd.Function):
                     k_blocks=k_blocks,
                     m_blocks=m_blocks,
                     n_queries=n_queries,
+                    q_pad=q_pad,
                     hidden_size=hidden_size,
                     inv_sqrt_h=hidden_size**-0.5,
                     n_chunks=n_chunks,
-                    block_h=_BLOCK_H_1Q,
+                    block_h=dq_block_h,
                     num_warps=4,
                 )
                 dq = dq_partial.sum(dim=0).to(ctx.q_dtype)

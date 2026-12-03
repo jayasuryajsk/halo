@@ -535,7 +535,10 @@ def _relative_position_bias_forward(upstream):
         relative_states = _fast_linear(self.linear, hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if torch.is_grad_enabled() and rel_logits.is_cuda and not torch.compiler.is_compiling():
+            rel_logits._inkling2_rel_source = (relative_states.detach(), self.proj.detach())
+        return rel_logits
 
     return forward
 
@@ -688,6 +691,64 @@ def _cached_packed_weights(owner: nn.Module, attr: str, weights: tuple[torch.Ten
     return cached[1]
 
 
+def _extract_trainable_plain(mod: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
+    if (
+        type(mod) is nn.Linear
+        and mod.bias is None
+        and mod.weight.dtype == dtype
+        and not hasattr(mod.weight, "_local_tensor")
+    ):
+        return mod.weight
+    return None
+
+
+class _FusedTrainableMultiLinearFn(torch.autograd.Function):
+    """Fuse K bias-free trainable nn.Linear projections sharing input ``x`` into 1 forward GEMM
+    and 2 backward GEMMs (1 dX + 1 dW, zero-copy dim-0 split -> born-contiguous weight grads)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor):
+        orig_shape = x.shape
+        x2 = x.reshape(-1, orig_shape[-1])
+        if x2.stride(-1) != 1:
+            x2 = x2.contiguous()
+        sizes = tuple(w.shape[0] for w in weights)
+        w_cat = torch.cat(weights, dim=0)
+        out_cat = torch.mm(x2, w_cat.t())
+        ctx.save_for_backward(x2, *weights)
+        ctx.orig_shape = orig_shape
+        ctx.sizes = sizes
+        lead = orig_shape[:-1]
+        return tuple(o.view(*lead, sz) for o, sz in zip(out_cat.split(sizes, dim=-1), sizes, strict=True))
+
+    @staticmethod
+    def backward(ctx, *grad_outs):
+        saved = ctx.saved_tensors
+        x2 = saved[0]
+        weights = saved[1:]
+        n_rows = x2.shape[0]
+        do_flats = [
+            g.reshape(n_rows, sz) if g is not None else x2.new_zeros(n_rows, sz)
+            for g, sz in zip(grad_outs, ctx.sizes, strict=True)
+        ]
+        do_cat = torch.cat(do_flats, dim=-1)
+        if ctx.needs_input_grad[0]:
+            w_cat = torch.cat(weights, dim=0)
+            dx = torch.mm(do_cat, w_cat).view(ctx.orig_shape)
+        else:
+            dx = None
+        if any(ctx.needs_input_grad[1:]):
+            dw_cat = torch.mm(do_cat.t(), x2)
+            # Splitting dim=0 on a row-major 2-D tensor produces zero-copy contiguous slices.
+            dws = tuple(
+                dw if need else None
+                for dw, need in zip(dw_cat.split(ctx.sizes, dim=0), ctx.needs_input_grad[1:], strict=True)
+            )
+        else:
+            dws = (None,) * len(weights)
+        return (dx, *dws)
+
+
 def _fast_attention_forward(
     attn: nn.Module,
     q_in: torch.Tensor,
@@ -700,22 +761,65 @@ def _fast_attention_forward(
     *,
     shared_qkv: bool,
 ) -> torch.Tensor | None:
-    """Fused QKVRS (5->1 GEMM on shared-input sliding layers) or QRS (3->1 GEMM on split-input layers) attention
-    fast path when running ``inkling2_relative_flex`` with frozen base weights and single-adapter LoRA."""
+    """Fused QKVRS (5->1 GEMM) / QKVRSG (6->1 GEMM for full-param) on shared-input sliding layers,
+    or QRS (3->1) / QRSG (4->1) on split-input full layers under ``inkling2_relative_flex``."""
     if (
         attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
         or getattr(attn, "attention_dropout", 0.0) != 0.0
     ):
         return None
     dtype = q_in.dtype
+    pos_ids = extra_kwargs.get("position_ids")
+    input_shape = q_in.shape[:-1]
     q_lora = _extract_frozen_lora(attn.q_proj.linear, dtype)
     r_lora = _extract_frozen_lora(attn.relative_position_bias.linear, dtype)
     s_w = _extract_frozen_plain(attn.sink_proj, dtype)
     if q_lora is None or r_lora is None or s_w is None:
-        return None
-
-    pos_ids = extra_kwargs.get("position_ids")
-    input_shape = q_in.shape[:-1]
+        # Full-parameter trainable path: fuse Q,[K,V],R,S,Gate (6->1 sliding / 4->1 full) into 1 GEMM!
+        q_w = _extract_trainable_plain(attn.q_proj.linear, dtype)
+        r_w = _extract_trainable_plain(attn.relative_position_bias.linear, dtype)
+        s_tw = _extract_trainable_plain(attn.sink_proj, dtype)
+        o_gate = getattr(attn.o_proj, "gate_proj", None)
+        o_lin = getattr(attn.o_proj, "linear", None)
+        g_w = _extract_trainable_plain(o_gate, dtype) if o_gate is not None else None
+        if q_w is None or r_w is None or s_tw is None or g_w is None or o_lin is None:
+            return None
+        if shared_qkv:
+            k_w = _extract_trainable_plain(attn.k_proj.linear, dtype)
+            v_w = _extract_trainable_plain(attn.v_proj.linear, dtype)
+            if k_w is None or v_w is None:
+                return None
+            q_raw, k_raw, v_raw, r_raw, s_raw, g_raw = _FusedTrainableMultiLinearFn.apply(
+                q_in, q_w, k_w, v_w, r_w, s_tw, g_w
+            )
+            k_states = attn.k_proj.sconv(k_raw, k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+            k_states = attn.k_proj.norm(k_states.view(*k_states.shape[:-1], -1, attn.k_proj.head_dim)).transpose(1, 2)
+            v_states = attn.v_proj.sconv(v_raw, v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+            v_states = attn.v_proj.norm(v_states.view(*v_states.shape[:-1], -1, attn.v_proj.head_dim)).transpose(1, 2)
+        else:
+            q_raw, r_raw, s_raw, g_raw = _FusedTrainableMultiLinearFn.apply(q_in, q_w, r_w, s_tw, g_w)
+            k_states = attn.k_proj(k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+            v_states = attn.v_proj(v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+        q_states = attn.q_proj.norm(q_raw.view(*input_shape, -1, attn.q_proj.head_dim), pos_ids).transpose(1, 2)
+        rpb = attn.relative_position_bias
+        rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), pos_ids)
+        position_bias = (rel_states @ rpb.proj).transpose(1, 2)
+        if torch.is_grad_enabled() and position_bias.is_cuda and not torch.compiler.is_compiling():
+            position_bias._inkling2_rel_source = (rel_states.detach(), rpb.proj.detach())
+        sinks = s_raw.transpose(1, 2).unsqueeze(-1)
+        attn_out, _ = inkling2_relative_flex_attention(
+            attn,
+            q_states,
+            k_states,
+            v_states,
+            attn_mask,
+            attn.scaling,
+            sliding_window=getattr(attn, "sliding_window", None),
+            position_bias=position_bias,
+            sinks=sinks,
+            position_ids=pos_ids,
+        )
+        return o_lin(inkling2_sigmoid_gate_mul(attn_out.reshape(*input_shape, -1), g_raw))
     if shared_qkv:
         k_lora = _extract_frozen_lora(attn.k_proj.linear, dtype)
         v_lora = _extract_frozen_lora(attn.v_proj.linear, dtype)

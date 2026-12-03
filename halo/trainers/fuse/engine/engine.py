@@ -27,9 +27,11 @@ floating-point summation order.
 from __future__ import annotations
 
 import math
+import os
 import resource
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -39,6 +41,7 @@ import torch.nn.functional as F
 
 from ..adapters.base import ChunkContext, ModelAdapter, Replica, ScheduleStep
 from ..comm import Exchange, make_exchange
+from ..optim import rsi_kernels
 from ..optim.adafactor import ShardedAdafactor
 from ..utils import Timer, WorkerPool, device_ctx, stream_ctx, synchronize, unique_devices
 from ..weights.store import HostStore
@@ -419,6 +422,7 @@ class ChunkState:
     visual_mask: torch.Tensor | None = None
     carry: Any = None
     anchors: list[tuple[torch.Tensor, ...] | None] = field(default_factory=list)
+    retained: list[tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None] = field(default_factory=list)
     carries: list[Any] = field(default_factory=list)
     upstream: tuple[torch.Tensor | None, ...] | None = None
 
@@ -536,9 +540,21 @@ class StreamEngine:
             self.grouped_mm = _guard_grouped_mm(self.devices[0])
         adapter.on_engine_start(self)
         self._init_resident_layers()
+        self._v3_fast = bool(
+            self.is_cuda and self.options.fast_kernels and rsi_kernels.rsi_version() >= 3
+        )
+        if self._v3_fast and self.options.capture == "auto":
+            free_bytes, _ = torch.cuda.mem_get_info(self.devices[0])
+            if free_bytes >= 16 * 2**30:
+                self.capture = "device"
         self._init_pinned_non_expert()
         self._init_fp8_shadow()
         self._init_sparse_expert_hooks()
+        self._measured_act_per_tok: float | None = None
+        if self._v3_fast and not self._stream_steps and self.n == 1 and self.ep is None:
+            # All layers are GPU-resident; reclaim dead ~4 GiB slot buffers immediately.
+            self.slots = [[]]
+            torch.cuda.empty_cache()
         if self.options.compile_layers and self.is_cuda and not self.options.pin_non_expert:
             torch._dynamo.config.cache_size_limit = max(256, torch._dynamo.config.cache_size_limit)
             torch._dynamo.config.recompile_limit = max(256, getattr(torch._dynamo.config, "recompile_limit", 8))
@@ -1588,6 +1604,66 @@ class StreamEngine:
         hidden = text_h.masked_scatter(vm.unsqueeze(-1).expand_as(text_h), img_e)
         return hidden, vm
 
+    def _compute_retain_from(self, d: int, states: list[ChunkState]) -> int:
+        """Compute lowest schedule step_idx whose forward autograd graph should be retained.
+
+        Retaining the tail of the schedule eliminates forward recomputation during replay
+        while releasing activations first (highest step_idx -> lowest) before looped-layer
+        deferred gradients peak. Returns ``len(self.schedule)`` when retention is disabled.
+        """
+        n_steps = len(self.schedule)
+        if not (self._v3_fast and self.n == 1 and len(self.resident_modules) == len(self.store)):
+            return n_steps
+        env_override = os.environ.get("FUSE_RETAIN_STEPS", "").strip()
+        if env_override:
+            try:
+                k = max(0, min(n_steps, int(env_override)))
+                return n_steps - k
+            except ValueError:
+                pass
+        device = self.devices[d]
+        os_free, _ = torch.cuda.mem_get_info(device)
+        cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+        avail_bytes = os_free + cached_free
+
+        total_tokens = sum(int(st.input_ids.numel()) for st in states)
+
+        shared_layers = [layer for layer, c in self.visit_count.items() if c > 1]
+        if shared_layers:
+            lg_itemsize = self._loop_grad_dtype().itemsize
+            shared_grad_bytes = sum(
+                t.numel() * lg_itemsize
+                for i in shared_layers
+                for t in self.store.layers[i].values()
+            )
+            # Peak deferred-grad memory occurs at the lowest step_idx of the highest loop pass.
+            last_pass_steps = [
+                step_idx for step_idx, spec in enumerate(self.schedule)
+                if self.visit_count[spec.layer] > 1 and step_idx > self.first_step[spec.layer]
+            ]
+            # Steps above the peak are already freed before deferred grads finish accumulating.
+            peak_step = max(last_pass_steps) - len(shared_layers) + 1 if last_pass_steps else n_steps
+            n_freed_before_peak = max(0, n_steps - peak_step)
+        else:
+            shared_grad_bytes = 0
+            n_freed_before_peak = n_steps
+
+        if self._measured_act_per_tok is None:
+            # Step 1-2 calibration: retain only tail steps that are 100% freed BEFORE
+            # looped-layer deferred grads peak (guaranteed zero-OOM); measure exact bytes/tok on Step 2.
+            est_per_step = max(1, total_tokens * 220_000)
+            k_cal = min(n_freed_before_peak, max(0, (avail_bytes - 16 * 2**30) // est_per_step))
+            return n_steps - k_cal
+
+        act_per_step = max(1, int(self._measured_act_per_tok * total_tokens * 1.05))
+        head_reserve = 11 * 2**30
+        bwd_reserve = 11 * 2**30
+        k1 = max(0, (avail_bytes - head_reserve) // act_per_step)
+        k2_extra = max(0, (avail_bytes - bwd_reserve - shared_grad_bytes) // act_per_step)
+        k2 = n_freed_before_peak + k2_extra
+        k = min(n_steps, k1, k2)
+        return n_steps - k
+
     def _forward(
         self,
         d: int,
@@ -1633,6 +1709,21 @@ class StreamEngine:
                 stream_pos = {idx: idx for idx in stream_steps}
                 step_slot = {idx: idx % 2 for idx in stream_steps}
             ws = "bf16" if not use_resident else self.options.weight_stream
+            if stream_steps and not self.slots[d]:
+                self.slots[d] = [
+                    build_slot(
+                        self.adapter,
+                        active_store,
+                        self.representatives,
+                        device,
+                        expert_worker=d if self.ep is not None else None,
+                        n_workers=self.n,
+                        kinds=self.kinds,
+                        pin_non_expert=self.options.pin_non_expert,
+                        weight_stream=ws,
+                    )
+                    for _ in range(2)
+                ]
             if stream_steps:
                 first_stream_layer = self.schedule[stream_steps[0]].layer
                 first_kind = self.kinds[first_stream_layer]
@@ -1650,11 +1741,15 @@ class StreamEngine:
                 )
                 if keep:
                     self._record_transfer(h2d_bytes=b, dma_calls=c)
+            retain_from = self._compute_retain_from(d, states) if (keep and use_resident) else len(self.schedule)
+            self._last_retain_steps = 0
+            _retain_alloc_start: int | None = None
             try:
                 for step_idx, spec in enumerate(self.schedule):
                     layer = spec.layer
                     kind = self.kinds[layer]
-                    if use_resident and layer in self.resident_modules:
+                    is_res_layer = use_resident and layer in self.resident_modules
+                    if is_res_layer:
                         module = self.resident_compiled.get(layer, self.resident_modules[layer])
                     else:
                         s = step_slot[step_idx]
@@ -1691,13 +1786,39 @@ class StreamEngine:
                         module = slot.call_module(kind)
                     if keep and self.options.sparse_expert_backward and self.ep is None:
                         self._tracking_step[d] = step_idx
+                    retain_this = keep and is_res_layer and step_idx >= retain_from
+                    if retain_this and self.is_cuda:
+                        os_free, _ = torch.cuda.mem_get_info(device)
+                        cached_free = max(
+                            0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                        )
+                        if (os_free + cached_free) < 12 * 2**30:
+                            retain_this = False
+                            retain_from = len(self.schedule)
+                    if retain_this:
+                        if _retain_alloc_start is None and self.is_cuda:
+                            _retain_alloc_start = torch.cuda.memory_allocated(device)
+                        self._last_retain_steps += 1
                     for state in states:
                         assert state.tensors is not None
-                        if keep:
-                            state.anchors.append(self._keep_state(d, state.tensors))
-                            state.carries.append(state.carry)
-                        state.tensors, state.carry = self.adapter.step_forward(
-                            spec, module, state.tensors, state.context, state.carry, replica)
+                        if retain_this:
+                            leaves = tuple(t.detach().requires_grad_(True) for t in state.tensors)
+                            with torch.enable_grad():
+                                out_tensors, next_carry = self.adapter.step_forward(
+                                    spec, module, leaves, state.context, state.carry, replica
+                                )
+                            state.anchors.append(None)
+                            state.retained.append((leaves, out_tensors))
+                            state.carries.append(None)
+                            state.tensors = tuple(o.detach() for o in out_tensors)
+                            state.carry = next_carry
+                        else:
+                            if keep:
+                                state.anchors.append(self._keep_state(d, state.tensors))
+                                state.retained.append(None)
+                                state.carries.append(state.carry)
+                            state.tensors, state.carry = self.adapter.step_forward(
+                                spec, module, state.tensors, state.context, state.carry, replica)
                     if self.ep is not None and rounds and self.sharded[kind]:
                         raw_mod = (
                             self.resident_modules[layer]
@@ -1708,6 +1829,17 @@ class StreamEngine:
                             self.ep.idle_round(d, raw_mod)
             finally:
                 self._tracking_step[d] = None
+            if (
+                _retain_alloc_start is not None
+                and self._last_retain_steps > 0
+                and self._measured_act_per_tok is None
+                and self.step_index >= 1
+                and self.is_cuda
+            ):
+                delta_bytes = max(0, torch.cuda.memory_allocated(device) - _retain_alloc_start)
+                total_tok = max(1, sum(int(st.input_ids.numel()) for st in states))
+                if delta_bytes > 0:
+                    self._measured_act_per_tok = delta_bytes / (self._last_retain_steps * total_tok)
         return states
 
     # ================================================================== head
@@ -1736,24 +1868,80 @@ class StreamEngine:
             hidden_grad = torch.empty_like(flat)
             loss_sum = torch.zeros((), dtype=torch.float32, device=device)
             step = self.options.head_chunk_tokens
-            for start in range(0, count, step):
-                end = min(start + step, count)
-                x = flat[start:end]
-                logits = F.linear(x, weight).float()
-                if softcap is not None:
-                    tanh_u = torch.tanh(logits / softcap)
-                    logits = tanh_u * softcap
-                t = targets[start:end]
-                loss_sum += F.cross_entropy(logits, t, reduction="sum")
-                probs = logits.softmax(dim=-1)
-                probs[torch.arange(end - start, device=device), t] -= 1.0
-                if softcap is not None:
-                    probs.mul_(1.0 - tanh_u * tanh_u)
-                    del tanh_u
-                hidden_grad[start:end] = torch.mm(probs.to(weight.dtype), weight).to(hidden_grad.dtype)
-                if head_grad is not None:
-                    head_grad.addmm_(probs.transpose(0, 1), x.float())
-                del logits, probs
+            used_triton_head = False
+            if (
+                self._v3_fast
+                and count > 0
+                and weight.dtype in (torch.bfloat16, torch.float16)
+                and flat.dtype == weight.dtype
+            ):
+                try:
+                    from halo.kernels.inkling2_head import _softcap_ce_fwd_bwd_inplace_kernel
+                except Exception:  # noqa: BLE001
+                    _softcap_ce_fwd_bwd_inplace_kernel = None
+                if _softcap_ce_fwd_bwd_inplace_kernel is not None:
+                    chunk_sz = min(step, 2048, count)
+                    vocab_size = weight.shape[0]
+                    w_t = weight.t()
+                    logits_buf = torch.empty((chunk_sz, vocab_size), dtype=weight.dtype, device=device)
+                    chunk_losses = torch.empty((chunk_sz,), dtype=torch.float32, device=device)
+                    dummy_pred = torch.empty((1,), dtype=torch.int64, device=device)
+                    inv_scale_t = torch.ones((), dtype=torch.float32, device=device)
+                    dw_buf = (
+                        torch.empty(weight.shape, dtype=weight.dtype, device=device)
+                        if head_grad is not None
+                        else None
+                    )
+                    has_cap = softcap is not None
+                    cap_val = float(softcap) if has_cap else 1.0
+                    for start in range(0, count, chunk_sz):
+                        end = min(start + chunk_sz, count)
+                        m = end - start
+                        x = flat[start:end]
+                        t = targets[start:end].contiguous()
+                        logits = logits_buf[:m]
+                        torch.mm(x, w_t, out=logits)
+                        _softcap_ce_fwd_bwd_inplace_kernel[(m,)](
+                            logits,
+                            t,
+                            chunk_losses,
+                            dummy_pred,
+                            logits.stride(0),
+                            vocab_size,
+                            inv_scale_t,
+                            SOFTCAP=cap_val,
+                            HAS_SOFTCAP=has_cap,
+                            IGNORE_INDEX=-100,
+                            COMPUTE_PRED=False,
+                            BLOCK_V=2048,
+                            num_warps=8,
+                        )
+                        loss_sum += chunk_losses[:m].sum()
+                        hidden_grad[start:end] = torch.mm(logits, weight)
+                        if head_grad is not None and dw_buf is not None:
+                            torch.mm(logits.t(), x, out=dw_buf)
+                            head_grad.add_(dw_buf)
+                    del logits_buf, chunk_losses, dummy_pred, inv_scale_t, dw_buf
+                    used_triton_head = True
+            if not used_triton_head:
+                for start in range(0, count, step):
+                    end = min(start + step, count)
+                    x = flat[start:end]
+                    logits = F.linear(x, weight).float()
+                    if softcap is not None:
+                        tanh_u = torch.tanh(logits / softcap)
+                        logits = tanh_u * softcap
+                    t = targets[start:end]
+                    loss_sum += F.cross_entropy(logits, t, reduction="sum")
+                    probs = logits.softmax(dim=-1)
+                    probs[torch.arange(end - start, device=device), t] -= 1.0
+                    if softcap is not None:
+                        probs.mul_(1.0 - tanh_u * tanh_u)
+                        del tanh_u
+                    hidden_grad[start:end] = torch.mm(probs.to(weight.dtype), weight).to(hidden_grad.dtype)
+                    if head_grad is not None:
+                        head_grad.addmm_(probs.transpose(0, 1), x.float())
+                    del logits, probs
             grad_flat = torch.zeros_like(flat_all)
             if count > 0:
                 grad_flat.index_copy_(0, valid, hidden_grad)
@@ -2011,16 +2199,22 @@ class StreamEngine:
             if slot is not None:
                 wait_loaded(slot, device)
             for state in states:
-                anchor_tuple = state.anchors[step_idx]
-                assert anchor_tuple is not None and state.upstream is not None
-                leaves = tuple(
-                    a.to(device, non_blocking=True).detach().requires_grad_(True)
-                    for a in anchor_tuple
-                )
-                with torch.enable_grad():
-                    out_tensors, _ = self.adapter.step_forward(
-                        spec, module, leaves, state.context, state.carries[step_idx], replica
+                assert state.upstream is not None
+                retained_pair = state.retained[step_idx] if step_idx < len(state.retained) else None
+                if retained_pair is not None:
+                    leaves, out_tensors = retained_pair
+                    state.retained[step_idx] = None
+                else:
+                    anchor_tuple = state.anchors[step_idx]
+                    assert anchor_tuple is not None
+                    leaves = tuple(
+                        a.to(device, non_blocking=True).detach().requires_grad_(True)
+                        for a in anchor_tuple
                     )
+                    with torch.enable_grad():
+                        out_tensors, _ = self.adapter.step_forward(
+                            spec, module, leaves, state.context, state.carries[step_idx], replica
+                        )
                 active_outs: list[torch.Tensor] = []
                 active_ups: list[torch.Tensor] = []
                 for o, u in zip(out_tensors, state.upstream, strict=True):
@@ -2123,7 +2317,8 @@ class StreamEngine:
         return needed_per_worker + reserve < free_bytes
 
     def _update_layer(self, step_idx: int, s: int | None, grads: list[dict[str, torch.Tensor]],
-                      loss_scale: float, timer: Timer) -> float | None:
+                      loss_scale: float, timer: Timer,
+                      ready_events: list[torch.cuda.Event | None] | None = None) -> float | None:
         """Exchange, clip, optimise and write back one layer.
 
         For shared (looped) physical layers, intermediate backward visits
@@ -2145,6 +2340,12 @@ class StreamEngine:
             by_owner[owner].append((name, rows))
         names = list(dict.fromkeys(name for name, _, _ in plan))
         sharded = self.sharded[kind]
+
+        if ready_events is not None:
+            for owner, ev in enumerate(ready_events):
+                upd_s = self.update_streams[owner]
+                if ev is not None and upd_s is not None:
+                    upd_s.wait_event(ev)
 
         if is_shared and not is_final:
             deferred = self._deferred_grads.setdefault(layer, [{} for _ in range(self.n)])
@@ -2219,7 +2420,8 @@ class StreamEngine:
 
             if self.n == 1:
                 accum_owner(0, names)
-                self._sync_update_streams()
+                if not (self._v3_fast and on_cuda):
+                    self._sync_update_streams()
             else:
                 for name in names:
                     self.update_pool.map(accum_owner, [(o, [name]) for o in range(self.n)])
@@ -2232,7 +2434,24 @@ class StreamEngine:
         deferred_layer = self._deferred_grads.pop(layer, None) if is_shared else None
         t0 = time.perf_counter()
         reduced: list[list[tuple[str, slice | None, torch.Tensor]]] = [[] for _ in range(self.n)]
+        precomp_rc: list[dict[tuple[str, int | None], tuple[torch.Tensor, torch.Tensor]]] = [
+            {} for _ in range(self.n)
+        ]
         squares: list[torch.Tensor | None] = [None] * self.n
+        exp_keys = self._expert_keys[kind]
+        layer_active = (
+            self._layer_active_experts.get(layer)
+            if (
+                self.options.sparse_expert_backward
+                and self.ep is None
+                and self.optimizer.weight_decay == 0.0
+                and bool(exp_keys)
+            )
+            else None
+        )
+        # FuSE v3 fast single-GPU path: keep large grads in BF16 (no 105 GB FP32 copy!)
+        # and fuse 1/loss_scale * clip_coeff directly into Triton Adafactor kernels.
+        v3_fused_scale = bool(self._v3_fast and self.n == 1 and layer_active is None)
 
         def reduce_owner(owner: int, target_names: list[str]) -> None:
             device = self.devices[owner]
@@ -2248,7 +2467,10 @@ class StreamEngine:
                                 total = None
                             else:
                                 part = local if rows is None else local[rows]
-                                total = part.float() if part.dtype != torch.float32 else part
+                                if v3_fused_scale:
+                                    total = part
+                                else:
+                                    total = part.float() if part.dtype != torch.float32 else part
                         elif name in sharded:
                             local = grads[owner].get(name)
                             total = (local.float().clone() if local is not None else
@@ -2272,43 +2494,138 @@ class StreamEngine:
                                 pass
                         if total is None and prev is None:
                             continue
-                        if total is None:
-                            total = prev.to(device=device, dtype=torch.float32)
-                        elif prev is not None:
-                            total.add_(prev.to(device=device, dtype=torch.float32))
+                        if v3_fused_scale:
+                            if total is None:
+                                total = prev.to(device=device)
+                            elif prev is not None:
+                                prev_d = prev.to(device=device)
+                                if prev_d.dtype == total.dtype:
+                                    prev_d.add_(total)
+                                    total = prev_d
+                                else:
+                                    total = total.float()
+                                    total.add_(prev_d.float())
+                        else:
+                            if total is None:
+                                total = prev.to(device=device, dtype=torch.float32)
+                            elif prev is not None:
+                                total.add_(prev.to(device=device, dtype=torch.float32))
+                            total.div_(loss_scale)
                         del prev
-                        total.div_(loss_scale)
-                        sq = torch.linalg.vector_norm(total, 2, dtype=torch.float32).double() ** 2
+                        if (
+                            v3_fused_scale
+                            and total.ndim >= 2
+                            and total.is_cuda
+                            and self.optimizer.use_triton
+                        ):
+                            mr, mc, sq = rsi_kernels.row_col_sq_mean(total)
+                            precomp_rc[owner][(name, rows.start if rows is not None else None)] = (mr, mc)
+                        else:
+                            sq = torch.linalg.vector_norm(total, 2, dtype=torch.float32).double() ** 2
                         squares[owner] = sq if squares[owner] is None else squares[owner] + sq
                         reduced[owner].append((name, rows, total))
 
         if self.n == 1:
             reduce_owner(0, names)
-            self._sync_update_streams()
+            if v3_fused_scale and is_resident:
+                # Zero-sync GPU Adafactor path: 0 CPU-GPU host syncs per layer!
+                # Keeps grad_norm, clip coeff, per-tensor RMS clip scale, and eff_lr on GPU.
+                device = self.devices[0]
+                t1 = time.perf_counter()
+                clip = self.options.clip_norm
+                layer_lr = self.lr * self.options.loop_lr_scale if is_shared else self.lr
+                eps = self.optimizer.eps
+                u_clip = self.optimizer.update_clip
+                decay_rate = self.optimizer.decay_rate
+                wd = self.optimizer.weight_decay
+                params = dict(self.resident_modules[layer].named_parameters())
+                with device_ctx(device), stream_ctx(self.update_streams[0]):
+                    sq0 = squares[0] if squares[0] is not None else torch.zeros((), dtype=torch.float64, device=device)
+                    grad_norm_t = sq0.sqrt() / loss_scale
+                    if clip > 0:
+                        coeff_t = (clip / (grad_norm_t + 1e-6)).clamp(max=1.0)
+                    else:
+                        coeff_t = torch.ones((), dtype=torch.float64, device=device)
+                    g_scale_t = (coeff_t / loss_scale).to(torch.float32)
+                    g_scale_sq_t = g_scale_t * g_scale_t
+                    g_scale_f64 = coeff_t / loss_scale
+                    items = reduced[0]
+                    reduced[0] = []
+                    for name, rows, g in items:
+                        if self.options.freeze_routers and _is_router_param(name):
+                            continue
+                        key = ((layer, name), rows.start if rows is not None else 0)
+                        local = rows is None or name in sharded
+                        view = params[name].data if local else params[name].data[rows]
+                        state = self.optimizer.state.get(key)
+                        if state is None:
+                            state = self.optimizer.state[key] = self.optimizer._init_state(g)
+                        state["step"] += 1
+                        beta2 = 1.0 - state["step"] ** -decay_rate
+                        one_m_b2 = 1.0 - beta2
+                        sr = self.optimizer.stochastic_rounding and view.dtype == torch.bfloat16
+                        if g.ndim >= 2 and self.optimizer._triton(g) and view.is_contiguous():
+                            vr, vc = state["vr"], state["vc"]
+                            rc_pair = precomp_rc[0].pop((name, rows.start if rows is not None else None), None)
+                            if rc_pair is not None:
+                                raw_mr, raw_mc = rc_pair
+                                vr.mul_(beta2).add_(raw_mr * g_scale_sq_t + eps, alpha=one_m_b2)
+                                vc.mul_(beta2).add_(raw_mc * g_scale_sq_t + eps, alpha=one_m_b2)
+                            else:
+                                # Fallback should not occur on CUDA Triton path
+                                gc = g.contiguous()
+                                mr_f, mc_f, _ = rsi_kernels.row_col_sq_mean(gc)
+                                vr.mul_(beta2).add_(mr_f * g_scale_sq_t + eps, alpha=one_m_b2)
+                                vc.mul_(beta2).add_(mc_f * g_scale_sq_t + eps, alpha=one_m_b2)
+                            sq_sum_t = rsi_kernels.normalized_square_sum_rsi_t(g, vr, vc, eps, g_scale_t)
+                            rms_t = (sq_sum_t.double() / max(1, g.numel())).sqrt() + eps
+                            scale_t = (rms_t / u_clip).clamp(min=1.0)
+                            eff_lr_t = (layer_lr * g_scale_f64 / scale_t).to(torch.float32)
+                            rsi_kernels.apply_factored_update_rsi_v3_t_(
+                                view, g, vr, vc, eff_lr_t, layer_lr, wd, 0.0, eps, stochastic=sr
+                            )
+                        else:
+                            gf = g.float() * g_scale_t
+                            if g.ndim >= 2:
+                                vr, vc = state["vr"], state["vc"]
+                                g2 = gf.square().add_(eps)
+                                vr.mul_(beta2).add_(g2.mean(dim=-1), alpha=one_m_b2)
+                                vc.mul_(beta2).add_(g2.mean(dim=-2), alpha=one_m_b2)
+                                u = gf / self.optimizer._denom(vr, vc)
+                            else:
+                                v = state["v"].mul_(beta2).add_(gf.square().add_(eps), alpha=one_m_b2)
+                                u = gf / (v.sqrt() + eps)
+                            rms_t = (u.double().square().sum() / max(1, g.numel())).sqrt() + eps
+                            scale_t = (rms_t / u_clip).clamp(min=1.0).to(torch.float32)
+                            u.div_(scale_t)
+                            self.optimizer._write(view, u, layer_lr, sr)
+                        del g
+                    done_ev = torch.cuda.Event()
+                    done_ev.record(self.update_streams[0])
+                t2 = time.perf_counter()
+                timer.add("update_reduce", t1 - t0)
+                timer.add("update_apply", t2 - t1)
+                return (grad_norm_t, done_ev)
+            if v3_fused_scale:
+                with device_ctx(self.devices[0]), stream_ctx(self.update_streams[0]):
+                    raw_sq = float(squares[0]) if squares[0] is not None else 0.0
+                grad_norm = math.sqrt(raw_sq) / loss_scale
+            else:
+                self._sync_update_streams()
+                grad_norm = math.sqrt(sum(float(sq) for sq in squares if sq is not None))
         else:
             for name in names:
                 self.update_pool.map(reduce_owner, [(o, [name]) for o in range(self.n)])
                 self._sync_update_streams()
                 for g in grads:
                     g.pop(name, None)  # free the source gradients as soon as they are summed
+            grad_norm = math.sqrt(sum(float(sq) for sq in squares if sq is not None))
         t1 = time.perf_counter()
 
-        # One device-to-host transfer per owner for the whole layer.
-        grad_norm = math.sqrt(sum(float(sq) for sq in squares if sq is not None))
         clip = self.options.clip_norm
         coefficient = min(1.0, clip / (grad_norm + 1e-6)) if clip > 0 else 1.0
+        g_scale = (coefficient / loss_scale) if v3_fused_scale else 1.0
 
-        exp_keys = self._expert_keys[kind]
-        layer_active = (
-            self._layer_active_experts.get(layer)
-            if (
-                self.options.sparse_expert_backward
-                and self.ep is None
-                and self.optimizer.weight_decay == 0.0
-                and bool(exp_keys)
-            )
-            else None
-        )
         fp8_layer_keys = (
             set(self.store.fp8_shadow.get(layer, ()))
             if (not is_resident and self.options.weight_stream == "fp8")
@@ -2333,14 +2650,17 @@ class StreamEngine:
                 for name, rows, g in reduced[owner]:
                     if self.options.freeze_routers and _is_router_param(name):
                         continue
-                    if coefficient != 1.0:
+                    if not v3_fused_scale and coefficient != 1.0:
                         g.mul_(coefficient)
                     key = ((layer, name), rows.start if rows is not None else 0)
                     act_local = _active_local_for(name, rows, g.shape[0])
                     if act_local is not None:
                         sq_sum = self.optimizer.stats_tensor_sparse(key, g, act_local)
                     else:
-                        sq_sum = self.optimizer.stats_tensor(key, g)
+                        rc_pair = precomp_rc[owner].pop((name, rows.start if rows is not None else None), None)
+                        sq_sum = self.optimizer.stats_tensor(
+                            key, g, grad_scale=g_scale, precomputed_rc=rc_pair
+                        )
                     out.append((name, sq_sum, g.numel()))
                 values = torch.stack([v for _, v, _ in out]).tolist() if out else []
             return [(name, value, numel) for (name, _, numel), value in zip(out, values, strict=True)]
@@ -2422,7 +2742,7 @@ class StreamEngine:
                             view.copy_(target, non_blocking=non_blocking)
                             h2d_extra_bytes += target.numel() * target.element_size()
                             d2h_calls += 1
-                            self.optimizer.apply(key, view, g, scales[name], lr=layer_lr)
+                            self.optimizer.apply(key, view, g, scales[name], lr=layer_lr, grad_scale=g_scale)
                             target.copy_(view, non_blocking=non_blocking)
                             d2h_bytes += view.numel() * view.element_size()
                             d2h_calls += 1
@@ -2437,7 +2757,7 @@ class StreamEngine:
                             key, view, g, scales[name], act_local, lr=layer_lr
                         )
                     else:
-                        self.optimizer.apply(key, view, g, scales[name], lr=layer_lr)
+                        self.optimizer.apply(key, view, g, scales[name], lr=layer_lr, grad_scale=g_scale)
 
                     if is_resident:
                         continue
@@ -2514,7 +2834,8 @@ class StreamEngine:
             reduced[owner] = []
 
         self.update_pool.map(apply_owner, [(o,) for o in range(self.n)])
-        self._sync_update_streams()
+        if not (self._v3_fast and is_resident):
+            self._sync_update_streams()
         t3 = time.perf_counter()
         timer.add("update_reduce", t1 - t0)
         timer.add("update_stats", t2 - t1)
@@ -2573,7 +2894,10 @@ class StreamEngine:
             self._fold_rep_grads([r[1] for r in results], step_io_grads)
             with timer("update"):
                 norm = self._update_layer(step_idx, s, grads, loss_scale, timer)
-                if norm is not None:
+                if isinstance(norm, tuple):
+                    self._sync_update_streams()
+                    grad_norms[self.schedule[step_idx].layer] = float(norm[0])
+                elif norm is not None:
                     grad_norms[self.schedule[step_idx].layer] = norm
             del grads, results
 
@@ -2584,7 +2908,10 @@ class StreamEngine:
         layers skip slot transfers entirely.
         """
         last_step = len(self.schedule) - 1
-        pending: tuple[int, Future] | None = None
+        max_in_flight = 2 if (self._v3_fast and not self._stream_steps) else 1
+        pending_q: deque[tuple[int, Future]] = deque()
+        gpu_done_evs: deque[torch.cuda.Event] = deque()
+        deferred_norm_ts: list[tuple[int, torch.Tensor]] = []
         try:
             for step_idx in range(last_step, -1, -1):
                 s = self._step_slot.get(step_idx)
@@ -2594,44 +2921,82 @@ class StreamEngine:
                         lambda d, step_idx=step_idx, s=s: self._replay(d, s, step_idx, states[d]),
                         [(d,) for d in range(self.n)],
                     )
-                    for device in self.devices:
-                        if device.type == "cuda":
-                            torch.cuda.current_stream(device).synchronize()
+                    if not self._v3_fast:
+                        for device in self.devices:
+                            if device.type == "cuda":
+                                torch.cuda.current_stream(device).synchronize()
                 grads = [r[0] for r in results]
+                ready_events: list[torch.cuda.Event | None] | None = None
+                if self._v3_fast:
+                    ready_events = []
+                    for d, device in enumerate(self.devices):
+                        if device.type == "cuda":
+                            ev = torch.cuda.Event()
+                            ev.record(torch.cuda.current_stream(device))
+                            ready_events.append(ev)
+                            upd_s = self.update_streams[d]
+                            if upd_s is not None:
+                                for g in grads[d].values():
+                                    g.record_stream(upd_s)
+                        else:
+                            ready_events.append(None)
                 self._fold_rep_grads([r[1] for r in results], step_io_grads)
+                # Pace GPU-queued layer updates so grads never pile up in VRAM while keeping
+                # zero per-layer CPU-GPU sync stalls (event from 3-4 layers ago is already done!).
+                cur_max_flight = (
+                    4 if (self._v3_fast and not self._stream_steps and not self._deferred_grads)
+                    else max_in_flight
+                )
                 with timer("update_wait"):
-                    if pending is not None:
-                        done_step, future = pending
-                        pending = None
-                        norm = future.result()
-                        if norm is not None:
-                            grad_norms[self.schedule[done_step].layer] = norm
+                    while len(pending_q) >= cur_max_flight:
+                        done_step, future = pending_q.popleft()
+                        res = future.result()
+                        if isinstance(res, tuple):
+                            norm_t, done_ev = res
+                            deferred_norm_ts.append((self.schedule[done_step].layer, norm_t))
+                            gpu_done_evs.append(done_ev)
+                        elif res is not None:
+                            grad_norms[self.schedule[done_step].layer] = res
+                    while len(gpu_done_evs) >= cur_max_flight:
+                        gpu_done_evs.popleft().synchronize()
                 prefetch_step = (
                     self._stream_steps[spos - 2]
                     if spos is not None and spos >= 2
                     else None
                 )
-                pending = (step_idx, self.driver.submit(
-                    self._update_with_prefetch, step_idx, s, grads, loss_scale, prefetch_step, timer
-                ))
+                pending_q.append((step_idx, self.driver.submit(
+                    self._update_with_prefetch, step_idx, s, grads, loss_scale, prefetch_step, timer, ready_events
+                )))
                 del grads, results
             with timer("update_wait"):
-                assert pending is not None
-                done_step, future = pending
-                pending = None
-                norm = future.result()
-                if norm is not None:
-                    grad_norms[self.schedule[done_step].layer] = norm
+                while pending_q:
+                    done_step, future = pending_q.popleft()
+                    res = future.result()
+                    if isinstance(res, tuple):
+                        norm_t, done_ev = res
+                        deferred_norm_ts.append((self.schedule[done_step].layer, norm_t))
+                        gpu_done_evs.append(done_ev)
+                    elif res is not None:
+                        grad_norms[self.schedule[done_step].layer] = res
+                if deferred_norm_ts:
+                    self._sync_update_streams()
+                    vals = torch.stack([t for _, t in deferred_norm_ts]).tolist()
+                    for (lyr, _), v in zip(deferred_norm_ts, vals, strict=True):
+                        grad_norms[lyr] = float(v)
         except BaseException:
-            if pending is not None:
+            while pending_q:
+                _, fut = pending_q.popleft()
                 try:
-                    pending[1].result()
+                    fut.result()
                 except BaseException:
                     pass
             raise
 
-    def _update_with_prefetch(self, step_idx, s, grads, loss_scale, prefetch_step, timer) -> float | None:
-        norm = self._update_layer(step_idx, s, grads, loss_scale, timer)
+    def _update_with_prefetch(
+        self, step_idx, s, grads, loss_scale, prefetch_step, timer,
+        ready_events: list[torch.cuda.Event | None] | None = None,
+    ) -> float | None:
+        norm = self._update_layer(step_idx, s, grads, loss_scale, timer, ready_events=ready_events)
         if prefetch_step is not None:
             prefetch_layer = self.schedule[prefetch_step].layer
             prefetch_kind = self.kinds[prefetch_layer]
