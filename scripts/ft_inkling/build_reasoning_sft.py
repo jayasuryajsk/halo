@@ -306,87 +306,144 @@ def main() -> int:
 
     # 2. tcapelle/train_ds_triton_sft_think (real GitHub PyTorch -> Triton @triton.jit + reasoning)
     print("[sft-build] Loading tcapelle/train_ds_triton_sft_think...", flush=True)
-    tt = load_dataset("tcapelle/train_ds_triton_sft_think", split="train")
-    for row in tt:
-        if stats["triton_think_kept"] + stats["triton_kernelbook_kept"] >= args.max_triton_examples:
-            break
-        py_code = (row.get("pt_code_without_tests") or row.get("format_pt_code") or "").strip()
-        tri_code = (row.get("triton_code") or row.get("input") or "").strip()
-        reasoning = (row.get("reasoning") or "").strip()
-        if not py_code or not tri_code or not reasoning or "@triton.jit" not in tri_code:
-            continue
-        if "torch._inductor" in tri_code or "empty_strided_cuda" in tri_code:
-            continue
-        if guard.is_contaminated(py_code):
-            stats["eval_contaminated_dropped"] += 1
-            continue
-        try:
-            ast.parse(tri_code)
-        except SyntaxError:
-            stats["audit_dropped"] += 1
-            continue
-        user_msg = (
-            f"Optimize the following PyTorch operator using a custom, memory-coalesced Triton GPU kernel (`@triton.jit`).\n\n"
-            f"### Reference PyTorch Implementation\n"
-            f"```python\n{py_code}\n```\n\n"
-            f"Output a single ```python``` block containing all imports and your Triton implementation."
-        )
-        msgs = [
-            {"role": "system", "content": _SYS_TRITON},
-            {"role": "user", "content": user_msg},
-            {
-                "role": "assistant",
-                "reasoning_content": reasoning[:4500],
-                "content": f"```python\n{tri_code}\n```",
-            },
-        ]
-        _try_add(msgs, "tcapelle/train_ds_triton_sft_think", 2.0, _norm_fp(tri_code), "triton_think_kept")
+    try:
+        tt = load_dataset("tcapelle/train_ds_triton_sft_think", split="train")
+        for row in tt:
+            if stats["triton_think_kept"] + stats["triton_kernelbook_kept"] >= args.max_triton_examples:
+                break
+            py_code = (row.get("pt_code_without_tests") or row.get("format_pt_code") or "").strip()
+            tri_code = (row.get("triton_code") or row.get("input") or "").strip()
+            reasoning = (row.get("reasoning") or "").strip()
+            if not py_code or not tri_code or not reasoning or "@triton.jit" not in tri_code:
+                continue
+            if "torch._inductor" in tri_code or "empty_strided_cuda" in tri_code:
+                continue
+            if guard.is_contaminated(py_code):
+                stats["eval_contaminated_dropped"] += 1
+                continue
+            try:
+                ast.parse(tri_code)
+            except SyntaxError:
+                stats["audit_dropped"] += 1
+                continue
+            user_msg = (
+                f"Optimize the following PyTorch operator using a custom, memory-coalesced Triton GPU kernel (`@triton.jit`).\n\n"
+                f"### Reference PyTorch Implementation\n"
+                f"```python\n{py_code}\n```\n\n"
+                f"Output a single ```python``` block containing all imports and your Triton implementation."
+            )
+            msgs = [
+                {"role": "system", "content": _SYS_TRITON},
+                {"role": "user", "content": user_msg},
+                {
+                    "role": "assistant",
+                    "reasoning_content": reasoning[:4500],
+                    "content": f"```python\n{tri_code}\n```",
+                },
+            ]
+            _try_add(msgs, "tcapelle/train_ds_triton_sft_think", 2.0, _norm_fp(tri_code), "triton_think_kept")
+    except Exception as exc:
+        print(f"[sft-build] Warning: tcapelle/train_ds_triton_sft_think skipped: {exc}", flush=True)
 
-    # 3. ppbhatt500/kernelbook-triton-reasoning-traces
+    # 3. ppbhatt500/kernelbook-triton-reasoning-traces (+ multiturn)
     print("[sft-build] Loading ppbhatt500/kernelbook-triton-reasoning-traces...", flush=True)
-    kb = load_dataset("ppbhatt500/kernelbook-triton-reasoning-traces", split="train")
-    for row in kb:
-        if stats["triton_think_kept"] + stats["triton_kernelbook_kept"] >= args.max_triton_examples:
-            break
-        if not row.get("result_correctness"):
-            continue
-        py_code = (row.get("pytorch_code") or "").strip()
-        tri_code = (row.get("triton_code") or "").strip()
-        reasoning = (row.get("model_reasoning") or "").strip()
-        if not py_code or not tri_code or not reasoning or "@triton.jit" not in tri_code:
-            continue
-        if "torch._inductor" in tri_code or "empty_strided_cuda" in tri_code:
-            continue
-        if guard.is_contaminated(py_code):
-            stats["eval_contaminated_dropped"] += 1
-            continue
-        try:
-            ast.parse(tri_code)
-        except SyntaxError:
-            stats["audit_dropped"] += 1
-            continue
-        user_msg = (
-            f"Optimize the following PyTorch operator (`{row.get('name', 'Model')}`) using a custom Triton GPU kernel.\n\n"
-            f"### Reference PyTorch Implementation\n"
-            f"```python\n{py_code}\n```\n\n"
-            f"Output a single ```python``` block containing all imports and your Triton implementation."
-        )
-        msgs = [
-            {"role": "system", "content": _SYS_TRITON},
-            {"role": "user", "content": user_msg},
-            {
-                "role": "assistant",
-                "reasoning_content": reasoning[:4500],
-                "content": f"```python\n{tri_code}\n```",
-            },
-        ]
-        _try_add(
-            msgs,
-            "ppbhatt500/kernelbook-triton-reasoning-traces",
-            float(row.get("result_speedup") or 1.5),
-            _norm_fp(tri_code),
-            "triton_kernelbook_kept",
-        )
+    try:
+        kb = load_dataset("ppbhatt500/kernelbook-triton-reasoning-traces", split="train")
+        for row in kb:
+            if stats["triton_think_kept"] + stats["triton_kernelbook_kept"] >= args.max_triton_examples:
+                break
+            if not row.get("result_correctness"):
+                continue
+            py_code = (row.get("pytorch_code") or "").strip()
+            tri_code = (row.get("triton_code") or "").strip()
+            reasoning = (row.get("model_reasoning") or "").strip()
+            if not py_code or not tri_code or not reasoning or "@triton.jit" not in tri_code:
+                continue
+            if "torch._inductor" in tri_code or "empty_strided_cuda" in tri_code:
+                continue
+            if guard.is_contaminated(py_code):
+                stats["eval_contaminated_dropped"] += 1
+                continue
+            try:
+                ast.parse(tri_code)
+            except SyntaxError:
+                stats["audit_dropped"] += 1
+                continue
+            user_msg = (
+                f"Optimize the following PyTorch operator (`{row.get('name', 'Model')}`) using a custom Triton GPU kernel.\n\n"
+                f"### Reference PyTorch Implementation\n"
+                f"```python\n{py_code}\n```\n\n"
+                f"Output a single ```python``` block containing all imports and your Triton implementation."
+            )
+            msgs = [
+                {"role": "system", "content": _SYS_TRITON},
+                {"role": "user", "content": user_msg},
+                {
+                    "role": "assistant",
+                    "reasoning_content": reasoning[:4500],
+                    "content": f"```python\n{tri_code}\n```",
+                },
+            ]
+            _try_add(
+                msgs,
+                "ppbhatt500/kernelbook-triton-reasoning-traces",
+                float(row.get("result_speedup") or 1.5),
+                _norm_fp(tri_code),
+                "triton_kernelbook_kept",
+            )
+    except Exception as exc:
+        print(f"[sft-build] Warning: ppbhatt500/kernelbook-triton-reasoning-traces skipped: {exc}", flush=True)
+
+    # 3b. ppbhatt500/kernelbook-triton-multiturn-reasoning-traces (verified Triton with reasoning)
+    try:
+        kb_mt = load_dataset("ppbhatt500/kernelbook-triton-multiturn-reasoning-traces", split="train")
+        for row in kb_mt:
+            if stats["triton_think_kept"] + stats["triton_kernelbook_kept"] >= args.max_triton_examples:
+                break
+            py_code = (row.get("pytorch_code") or "").strip()
+            tri_code = (row.get("final_triton_code") or "").strip()
+            if not py_code or not tri_code or "@triton.jit" not in tri_code:
+                continue
+            if "torch._inductor" in tri_code or "empty_strided_cuda" in tri_code or guard.is_contaminated(py_code):
+                continue
+            try:
+                ast.parse(tri_code)
+            except SyntaxError:
+                continue
+            # Extract last assistant reasoning from full_messages or turns
+            fmsgs = row.get("full_messages") or []
+            reason = ""
+            for m in reversed(fmsgs):
+                if isinstance(m, dict) and m.get("role") == "assistant":
+                    rc = (m.get("reasoning_content") or "").strip()
+                    if rc:
+                        reason = rc
+                        break
+                    txt = str(m.get("content") or "")
+                    mt = _THINK_RE.search(txt)
+                    if mt:
+                        reason = mt.group(1).strip()
+                        break
+            if not reason:
+                continue
+            user_msg = (
+                f"Optimize the following PyTorch operator using a custom Triton GPU kernel.\n\n"
+                f"### Reference PyTorch Implementation\n"
+                f"```python\n{py_code}\n```\n\n"
+                f"Output a single ```python``` block containing all imports and your Triton implementation."
+            )
+            msgs = [
+                {"role": "system", "content": _SYS_TRITON},
+                {"role": "user", "content": user_msg},
+                {
+                    "role": "assistant",
+                    "reasoning_content": reason[:4500],
+                    "content": f"```python\n{tri_code}\n```",
+                },
+            ]
+            _try_add(msgs, "ppbhatt500/kernelbook-triton-multiturn-reasoning-traces", 2.0, _norm_fp(tri_code), "triton_kernelbook_kept")
+    except Exception as exc:
+        print(f"[sft-build] Warning: multiturn kernelbook skipped: {exc}", flush=True)
 
     # 4. Optional on-policy H200-verified winners (from Round 1 / Round 2 RLVR)
     for wpath in args.rlvr_winners:
