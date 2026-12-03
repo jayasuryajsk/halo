@@ -11,6 +11,8 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import env_flag
+from halo.kernels.inkling2_moe import inkling2_grouped_moe_forward
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
@@ -42,6 +44,52 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
         the module would register it as a submodule and leave the class-level ``None`` latch in place."""
         self.act_fn = experts.act_fn
         self._fused_glu_mul = experts.act_fn.forward
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Single-GPU frozen bf16/fp16 fast path: dispatches to the single-node fused Triton MoE kernel (3-launch
+        counting sort + zero saved ``gathered``/``activated`` intermediates, saving ~52 MiB per 1k tokens per pass)."""
+        if (
+            self.ep_size == 1
+            and self.expert_tp_size == 1
+            and not self.has_frozen_banks
+            and self._lowp is None
+            and not (self._expert_adapters_enabled and self._expert_lora_attrs)
+            and hasattr(self, "gate_up_proj")
+            and hasattr(self, "down_proj")
+            and not self.gate_up_proj.requires_grad
+            and not self.down_proj.requires_grad
+            and not hasattr(self.gate_up_proj, "_local_tensor")
+            and not hasattr(self.down_proj, "_local_tensor")
+            and tokens.is_cuda
+            and output_dtype in (torch.bfloat16, torch.float16)
+            and self.gate_up_proj.dtype == output_dtype
+            and self.down_proj.dtype == output_dtype
+            and env_flag("HALO_INKLING2_TRITON_MOE", default=True)
+        ):
+            gate_cap = getattr(getattr(self.act_fn, "gate_softcap", None), "softcap", None)
+            up_cap = getattr(getattr(self.act_fn, "up_softcap", None), "softcap", None)
+            if gate_cap is not None and up_cap is not None:
+                out = inkling2_grouped_moe_forward(
+                    tokens,
+                    experts,
+                    weights,
+                    self.gate_up_proj.transpose(-2, -1),
+                    self.down_proj.transpose(-2, -1),
+                    self.act_fn,
+                    self.experts_per_rank,
+                    gate_cap=gate_cap,
+                    up_cap=up_cap,
+                )
+                return out if out.dtype == output_dtype else out.to(output_dtype)
+        return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         slots = self.FAMILY.frozen_expert_slots

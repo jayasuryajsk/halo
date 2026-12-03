@@ -75,7 +75,9 @@ def _cached_doc_ids(position_ids: torch.Tensor, batch: int) -> torch.Tensor | No
     if batch not in cache:
         restarts = getattr(position_ids, _RESTARTS_ATTR, None)
         if restarts is None:
-            if position_ids.is_cuda and batch * position_ids.shape[-1] < 8192:
+            if position_ids.is_cuda and (
+                batch * position_ids.shape[-1] < 8192 or torch.cuda.is_current_stream_capturing()
+            ):
                 restarts = position_ids.shape[-1] > 1
             else:
                 restarts = position_ids.shape[-1] > 1 and bool((position_ids[..., 1:] == 0).any())
@@ -158,6 +160,8 @@ def _relative_score_mod(position_bias: torch.Tensor):
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
+    if q_length == kv_length and torch.cuda.is_current_stream_capturing():
+        return kwargs.get("attention_mask")
     mask = flash_attention_mask if q_length == kv_length else eager_mask
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 

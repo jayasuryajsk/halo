@@ -5,16 +5,19 @@ stop at the start of each packed document, and the block and message attention r
 from __future__ import annotations
 
 import functools
+import gc
 import math
 import threading
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as _torch_ckpt
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_float
 from halo.kernels.inkling2_head import inkling2_fused_linear_softcap_ce
 from halo.kernels.inkling2_moe import inkling2_grouped_moe_forward
 from halo.kernels.inkling2_ops import (
@@ -34,7 +37,7 @@ from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
 )
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import patch_layer_forward, scoped_checkpoint_func
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -59,10 +62,13 @@ _DEFERRED_MSG_ATTR = "_inkling2_deferred_message_spec"
 # Thread-local selective gradient-checkpointing state on CUDA: holds ``[call_idx, skip_set]`` while inside
 # ``Inkling2LoopTextModel.forward`` so passes fitting within VRAM skip redundant backward recomputation.
 _SELECTIVE_GC_TLS = threading.local()
-# Lazily cached packed frozen weights for fused MessageGate dual-proj and fused QKVRS/QRS attention projections.
+# Lazily cached packed frozen weights for fused MessageGate dual-proj and fused QKVRS[GKVw]/QRS[G] attention projections.
 _PACKED_FM_ATTR = "_inkling2_packed_fm"
 _PACKED_QKVRS_ATTR = "_inkling2_packed_qkvrs"
+_PACKED_QKVRSG_ATTR = "_inkling2_packed_qkvrsg"
+_PACKED_QKVRSGKVW_ATTR = "_inkling2_packed_qkvrsgkvw"
 _PACKED_QRS_ATTR = "_inkling2_packed_qrs"
+_PACKED_QRSG_ATTR = "_inkling2_packed_qrsg"
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -390,9 +396,261 @@ def _softcapped_swiglu_forward(upstream):
     return forward
 
 
+# Full-step CUDA Graph cache on ``ForCausalLM`` / ``ForConditionalGeneration`` for single-GPU static-shape training.
+_CUDA_GRAPH_CACHE_ATTR = "_inkling2_cuda_graph_cache"
+_CUDA_GRAPH_MAX_TRAINABLE_PARAMS = 128_000_000
+
+
+class _CUDAGraphedCausalLMFn(torch.autograd.Function):
+    """Replay a captured forward/backward CUDA Graph pair sharing one memory pool, exposing exact gradients to
+    PyTorch autograd for every trainable parameter so standard ``Trainer`` / ``AdamW`` / grad-accumulation work."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor | None,
+        shift_labels: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        attention_mask: torch.Tensor | None,
+        entry: dict,
+        *trainable_params: torch.Tensor,
+    ):
+        entry["static_input_ids"].copy_(input_ids)
+        if labels is not None:
+            entry["static_labels"].copy_(labels)
+        if shift_labels is not None:
+            entry["static_shift_labels"].copy_(shift_labels)
+        if position_ids is not None:
+            entry["static_position_ids"].copy_(position_ids)
+        if attention_mask is not None:
+            entry["static_attention_mask"].copy_(attention_mask)
+        entry["fwd_graph"].replay()
+        ctx.entry = entry
+        loss_out = entry["static_loss"].clone()
+        acc = entry["static_token_accuracy"]
+        acc_out = acc.clone() if acc is not None else entry["dummy_acc"]
+        return loss_out, acc_out
+
+    @staticmethod
+    def backward(ctx, grad_loss: torch.Tensor, grad_acc):
+        entry = ctx.entry
+        entry["static_grad_loss"].copy_(grad_loss)
+        entry["bwd_graph"].replay()
+        return (None, None, None, None, None, None, *entry["static_grads"])
+
+
+def _has_active_dropout(model: nn.Module) -> bool:
+    for mod in model.modules():
+        if isinstance(mod, nn.Dropout) and mod.p > 0.0 and mod.training:
+            return True
+        if getattr(mod, "attention_dropout", 0.0) != 0.0:
+            return True
+    return False
+
+
+def _eager_fused_head_core(
+    model: nn.Module,
+    input_ids,
+    attention_mask,
+    position_ids,
+    cache,
+    inputs_embeds,
+    labels,
+    shift_labels,
+    use_cache,
+    reduction: str,
+    return_token_accuracy: bool,
+    extra_kwargs: dict,
+):
+    outputs = model.model(
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        inputs_embeds=inputs_embeds,
+        use_cache=use_cache,
+        **extra_kwargs,
+    )
+    hidden_states = outputs.last_hidden_state
+    if shift_labels is None:
+        shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
+        shift_targets = labels[..., 1:].contiguous().reshape(-1)
+    else:
+        shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
+        shift_targets = shift_labels.contiguous().reshape(-1)
+
+    weight = model.lm_head.weight
+    if not weight.requires_grad:
+        weight = weight.detach()
+
+    loss, pred_tokens = inkling2_fused_linear_softcap_ce(
+        shift_hidden,
+        weight,
+        shift_targets,
+        softcap=model.logit_softcap.softcap,
+        ignore_index=-100,
+        reduction=reduction,
+        chunk_size=1024,
+        return_predicted_tokens=return_token_accuracy,
+    )
+    if return_token_accuracy:
+        valid = shift_targets != -100
+        token_accuracy = ((pred_tokens == shift_targets) & valid).sum() / valid.sum().clamp(min=1)
+    else:
+        token_accuracy = None
+    return outputs, loss, token_accuracy
+
+
+def _can_use_cuda_graph(
+    model: nn.Module,
+    input_ids,
+    inputs_embeds,
+    cache,
+    kwargs: dict,
+) -> tuple[torch.Tensor, ...] | None:
+    if (
+        not env_flag("HALO_INKLING2_CUDA_GRAPH", default=True)
+        or not model.training
+        or not torch.is_grad_enabled()
+        or not isinstance(input_ids, torch.Tensor)
+        or not input_ids.is_cuda
+        or input_ids.ndim != 2
+        or input_ids.numel() > 8192
+        or inputs_embeds is not None
+        or cache is not None
+        or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+        or kwargs.get("pixel_values") is not None
+        or kwargs.get("pixel_values_videos") is not None
+        or kwargs.get("output_attentions")
+        or kwargs.get("output_hidden_states")
+        or kwargs.get("output_router_logits")
+        or any(isinstance(v, torch.Tensor) for v in kwargs.values())
+    ):
+        return None
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        if torch.distributed.get_world_size() > 1:
+            return None
+    trainable = tuple(p for p in model.parameters() if p.requires_grad)
+    if not trainable:
+        return None
+    total_numel = 0
+    for p in trainable:
+        if not p.is_cuda or hasattr(p, "_local_tensor"):
+            return None
+        total_numel += p.numel()
+        if total_numel > _CUDA_GRAPH_MAX_TRAINABLE_PARAMS:
+            return None
+    return trainable
+
+
+def _capture_causal_lm_graph(
+    model: nn.Module,
+    trainable: tuple[torch.Tensor, ...],
+    stream: torch.cuda.Stream,
+    input_ids: torch.Tensor,
+    labels: torch.Tensor | None,
+    shift_labels: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    attention_mask: torch.Tensor | None,
+    use_cache,
+    reduction: str,
+    return_token_accuracy: bool,
+    extra_kwargs: dict,
+) -> dict:
+    # Temporarily enforce non-reentrant checkpointing during graph capture (bit-identical math, CUDAGraph-safe).
+    saved_ckpt_funcs: list[tuple[nn.Module, object]] = []
+    non_reentrant_fn = scoped_checkpoint_func(functools.partial(_torch_ckpt.checkpoint, use_reentrant=False))
+    for mod in model.modules():
+        if isinstance(mod, GradientCheckpointingLayer) and getattr(mod, "gradient_checkpointing", False):
+            saved_ckpt_funcs.append((mod, mod._gradient_checkpointing_func))
+            mod._gradient_checkpointing_func = non_reentrant_fn
+    try:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            # 1 warmup fwd + autograd.grad on `stream` compiles kernels & binds AccumulateGrad nodes to `stream`.
+            _, w_loss, _ = _eager_fused_head_core(
+                model,
+                input_ids,
+                attention_mask,
+                position_ids,
+                None,
+                None,
+                labels,
+                shift_labels,
+                use_cache,
+                reduction,
+                return_token_accuracy,
+                extra_kwargs,
+            )
+            _ = torch.autograd.grad(w_loss, trainable, allow_unused=True)
+            del w_loss
+        torch.cuda.current_stream().wait_stream(stream)
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        pool = torch.cuda.graph_pool_handle()
+        s_inp = input_ids.clone()
+        s_lab = labels.clone() if labels is not None else None
+        s_slab = shift_labels.clone() if shift_labels is not None else None
+        s_pos = position_ids.clone() if position_ids is not None else None
+        s_mask = attention_mask.clone() if attention_mask is not None else None
+        s_grad_loss = torch.ones((), dtype=torch.float32, device=input_ids.device)
+        dummy_acc = torch.zeros((), dtype=torch.float32, device=input_ids.device)
+
+        fwd_graph = torch.cuda.CUDAGraph()
+        bwd_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(fwd_graph, pool=pool, stream=stream):
+            _, s_loss, s_acc = _eager_fused_head_core(
+                model,
+                s_inp,
+                s_mask,
+                s_pos,
+                None,
+                None,
+                s_lab,
+                s_slab,
+                use_cache,
+                reduction,
+                return_token_accuracy,
+                extra_kwargs,
+            )
+        with torch.cuda.graph(bwd_graph, pool=pool, stream=stream):
+            s_grads = torch.autograd.grad(
+                s_loss,
+                trainable,
+                grad_outputs=s_grad_loss,
+                allow_unused=True,
+            )
+        torch.cuda.synchronize()
+        return {
+            "pool": pool,
+            "fwd_graph": fwd_graph,
+            "bwd_graph": bwd_graph,
+            "static_input_ids": s_inp,
+            "static_labels": s_lab,
+            "static_shift_labels": s_slab,
+            "static_position_ids": s_pos,
+            "static_attention_mask": s_mask,
+            "static_loss": s_loss,
+            "static_token_accuracy": s_acc,
+            "static_grad_loss": s_grad_loss,
+            "static_grads": s_grads,
+            "dummy_acc": dummy_acc,
+            "param_ptrs": tuple(p.data_ptr() for p in trainable),
+        }
+    finally:
+        for mod, orig_fn in saved_ckpt_funcs:
+            mod._gradient_checkpointing_func = orig_fn
+
+
 def _fused_head_causal_lm_forward(upstream, output_cls, *, multimodal: bool):
     """Chunked fused linear + softcap cross-entropy on CUDA training forwards with labels, avoiding the
-    ``[B, S, V]`` fp32 logits allocation while matching ``logit_softcap(lm_head(h).float())``."""
+    ``[B, S, V]`` fp32 logits allocation while matching ``logit_softcap(lm_head(h).float())``. When single-GPU
+    static-shape training qualifies, captures forward+backward in a shared-pool CUDA Graph to eliminate Python
+    kernel-launch overhead."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -442,44 +700,100 @@ def _fused_head_causal_lm_forward(upstream, output_cls, *, multimodal: bool):
         num_items_in_batch = kwargs.pop("num_items_in_batch", None)
         return_token_accuracy = bool(kwargs.pop("return_token_accuracy", False))
         return_dict = kwargs.get("return_dict")
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            cache=cache,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **kwargs,
-        )
-        hidden_states = outputs.last_hidden_state
-        if shift_labels is None:
-            shift_hidden = hidden_states[..., :-1, :].contiguous().reshape(-1, hidden_states.shape[-1])
-            shift_targets = labels[..., 1:].contiguous().reshape(-1)
-        else:
-            shift_hidden = hidden_states.contiguous().reshape(-1, hidden_states.shape[-1])
-            shift_targets = shift_labels.contiguous().reshape(-1)
-
-        weight = self.lm_head.weight
-        if not weight.requires_grad:
-            weight = weight.detach()
-
         reduction = "sum" if num_items_in_batch is not None else "mean"
-        loss, pred_tokens = inkling2_fused_linear_softcap_ce(
-            shift_hidden,
-            weight,
-            shift_targets,
-            softcap=self.logit_softcap.softcap,
-            ignore_index=-100,
-            reduction=reduction,
-            chunk_size=1024,
-            return_predicted_tokens=return_token_accuracy,
-        )
-        if return_token_accuracy:
-            valid = shift_targets != -100
-            token_accuracy = ((pred_tokens == shift_targets) & valid).sum() / valid.sum().clamp(min=1)
-        else:
-            token_accuracy = None
 
+        # Fast path: single-GPU full-step CUDA Graph (eliminates ~13k Python kernel launches/step).
+        trainable = _can_use_cuda_graph(self, input_ids, inputs_embeds, cache, kwargs)
+        if trainable is not None:
+            state = getattr(self, _CUDA_GRAPH_CACHE_ATTR, None)
+            if state is None:
+                state = {"stream": torch.cuda.Stream(), "entries": {}, "failed": set(), "no_dropout": not _has_active_dropout(self)}
+                setattr(self, _CUDA_GRAPH_CACHE_ATTR, state)
+            if state["no_dropout"]:
+                key = (
+                    tuple(input_ids.shape),
+                    None if labels is None else (tuple(labels.shape), labels.dtype),
+                    None if shift_labels is None else (tuple(shift_labels.shape), shift_labels.dtype),
+                    None if position_ids is None else (tuple(position_ids.shape), position_ids.dtype),
+                    None if attention_mask is None else (tuple(attention_mask.shape), attention_mask.dtype),
+                    reduction,
+                    return_token_accuracy,
+                    bool(use_cache),
+                    tuple(sorted(kwargs.keys())),
+                )
+                if key not in state["failed"]:
+                    entry = state["entries"].get(key)
+                    cur_ptrs = tuple(p.data_ptr() for p in trainable)
+                    if entry is not None and entry["param_ptrs"] != cur_ptrs:
+                        state["entries"].pop(key, None)
+                        entry = None
+                    if entry is None and not state["entries"]:
+                        try:
+                            entry = _capture_causal_lm_graph(
+                                self,
+                                trainable,
+                                state["stream"],
+                                input_ids,
+                                labels,
+                                shift_labels,
+                                position_ids,
+                                attention_mask,
+                                use_cache,
+                                reduction,
+                                return_token_accuracy,
+                                kwargs,
+                            )
+                            state["entries"][key] = entry
+                        except Exception:
+                            state["failed"].add(key)
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            entry = None
+                    if entry is not None:
+                        loss, acc_out = _CUDAGraphedCausalLMFn.apply(
+                            input_ids,
+                            labels,
+                            shift_labels,
+                            position_ids,
+                            attention_mask,
+                            entry,
+                            *trainable,
+                        )
+                        token_accuracy = acc_out if return_token_accuracy else None
+                        if num_items_in_batch is not None:
+                            loss = loss / num_items_in_batch
+                        out_kwargs = {
+                            "loss": loss,
+                            "logits": None,
+                            "cache": None,
+                            "hidden_states": None,
+                            "attentions": None,
+                            "router_logits": None,
+                        }
+                        if multimodal:
+                            out_kwargs["image_outputs"] = None
+                            out_kwargs["video_outputs"] = None
+                        result = output_cls(**out_kwargs)
+                        if token_accuracy is not None:
+                            result.token_accuracy = token_accuracy
+                        if return_dict is False:
+                            return result.to_tuple()
+                        return result
+
+        outputs, loss, token_accuracy = _eager_fused_head_core(
+            self,
+            input_ids,
+            attention_mask,
+            position_ids,
+            cache,
+            inputs_embeds,
+            labels,
+            shift_labels,
+            use_cache,
+            reduction,
+            return_token_accuracy,
+            kwargs,
+        )
         if num_items_in_batch is not None:
             loss = loss / num_items_in_batch
 
@@ -535,7 +849,15 @@ def _relative_position_bias_forward(upstream):
         relative_states = _fast_linear(self.linear, hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if (
+            torch.is_grad_enabled()
+            and rel_logits.is_cuda
+            and (rel_logits.shape[0] * rel_logits.shape[2] > 1024)
+            and not torch.compiler.is_compiling()
+        ):
+            rel_logits._inkling2_rel_source = (relative_states.detach(), self.proj.detach())
+        return rel_logits
 
     return forward
 
@@ -610,7 +932,7 @@ def _extract_frozen_plain(mod: nn.Module, dtype: torch.dtype) -> torch.Tensor | 
 
 
 class _FusedMultiLoRALinearFn(torch.autograd.Function):
-    """Fuses K frozen-base LoRA projections + 1 frozen-base plain projection sharing the same input ``x`` into a
+    """Fuses K frozen-base LoRA projections + M frozen-base plain projections sharing the same input ``x`` into a
     single big base GEMM and a single concatenated LoRA-A GEMM in both forward and backward."""
 
     @staticmethod
@@ -637,9 +959,10 @@ class _FusedMultiLoRALinearFn(torch.autograd.Function):
             sl.addmm_(hs[i], w_bs[i].t(), alpha=scalings[i])
             outs.append(sl.view(*orig_shape[:-1], sz))
             off += sz
-        # Trailing plain frozen projection (sink_proj)
-        sz_last = sizes[-1]
-        outs.append(out_cat[:, off : off + sz_last].view(*orig_shape[:-1], sz_last))
+        # Trailing plain frozen projections (sink_proj, and optionally o_proj.gate_proj, k/v sconv.weight_proj)
+        for sz_plain in sizes[k:]:
+            outs.append(out_cat[:, off : off + sz_plain].view(*orig_shape[:-1], sz_plain))
+            off += sz_plain
 
         ctx.save_for_backward(x2, w_base_cat, a_cat, *hs, *w_bs)
         ctx.sizes = sizes
@@ -664,17 +987,23 @@ class _FusedMultiLoRALinearFn(torch.autograd.Function):
         dx = torch.mm(do_cat, w_base_cat)
 
         dh_scaled_list = []
-        d_as: list[torch.Tensor | None] = []
         d_bs: list[torch.Tensor | None] = []
         for i in range(k):
             sc = ctx.scalings[i]
             do_i = do_flats[i]
             dh_i = torch.mm(do_i, w_bs[i])
-            dh_s = dh_i * sc
-            dh_scaled_list.append(dh_s)
-            d_as.append(torch.mm(dh_s.t(), x2) if ctx.needs_input_grad[4 + i] else None)
+            dh_scaled_list.append(dh_i * sc)
             d_bs.append(torch.mm(do_i.t(), hs[i] * sc) if ctx.needs_input_grad[4 + k + i] else None)
-        dx.addmm_(torch.cat(dh_scaled_list, dim=-1), a_cat)
+        dh_scaled_cat = torch.cat(dh_scaled_list, dim=-1)
+        dx.addmm_(dh_scaled_cat, a_cat)
+        if any(ctx.needs_input_grad[4 : 4 + k]):
+            d_a_cat = torch.mm(dh_scaled_cat.t(), x2)
+            d_as = [
+                da if ctx.needs_input_grad[4 + i] else None
+                for i, da in enumerate(d_a_cat.split(ctx.ranks, dim=0))
+            ]
+        else:
+            d_as = [None] * k
         return (dx.view(ctx.orig_shape), None, None, None, *d_as, *d_bs)
 
 
@@ -700,8 +1029,8 @@ def _fast_attention_forward(
     *,
     shared_qkv: bool,
 ) -> torch.Tensor | None:
-    """Fused QKVRS (5->1 GEMM on shared-input sliding layers) or QRS (3->1 GEMM on split-input layers) attention
-    fast path when running ``inkling2_relative_flex`` with frozen base weights and single-adapter LoRA."""
+    """Fused QKVRS[GKVw] (up to 8->1 GEMM on shared-input sliding layers) or QRS[G] (up to 4->1 GEMM on split-input
+    layers) attention fast path when running ``inkling2_relative_flex`` with frozen base weights and single-adapter LoRA."""
     if (
         attn.config._attn_implementation != INKLING2_RELATIVE_FLEX
         or getattr(attn, "attention_dropout", 0.0) != 0.0
@@ -714,48 +1043,156 @@ def _fast_attention_forward(
     if q_lora is None or r_lora is None or s_w is None:
         return None
 
+    o_gate = getattr(attn.o_proj, "gate_proj", None)
+    o_lin = getattr(attn.o_proj, "linear", None)
+    g_w = _extract_frozen_plain(o_gate, dtype) if (o_gate is not None and o_lin is not None) else None
+
     pos_ids = extra_kwargs.get("position_ids")
     input_shape = q_in.shape[:-1]
+    g_raw: torch.Tensor | None = None
     if shared_qkv:
         k_lora = _extract_frozen_lora(attn.k_proj.linear, dtype)
         v_lora = _extract_frozen_lora(attn.v_proj.linear, dtype)
         if k_lora is None or v_lora is None:
             return None
-        w_cat = _cached_packed_weights(attn, _PACKED_QKVRS_ATTR, (q_lora[0], k_lora[0], v_lora[0], r_lora[0], s_w))
-        sizes = (q_lora[0].shape[0], k_lora[0].shape[0], v_lora[0].shape[0], r_lora[0].shape[0], s_w.shape[0])
-        scalings = (q_lora[3], k_lora[3], v_lora[3], r_lora[3])
-        q_raw, k_raw, v_raw, r_raw, s_raw = _FusedMultiLoRALinearFn.apply(
-            q_in,
-            w_cat,
-            sizes,
-            scalings,
-            q_lora[1],
-            k_lora[1],
-            v_lora[1],
-            r_lora[1],
-            q_lora[2],
-            k_lora[2],
-            v_lora[2],
-            r_lora[2],
+        k_sconv = attn.k_proj.sconv
+        v_sconv = attn.v_proj.sconv
+        can_fuse_dyn_conv = (
+            extra_kwargs.get("seq_idx") is None
+            and hasattr(k_sconv, "static_weight")
+            and hasattr(v_sconv, "static_weight")
         )
-        k_states = attn.k_proj.sconv(k_raw, k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+        kw_w = _extract_frozen_plain(getattr(k_sconv, "weight_proj", None), dtype) if can_fuse_dyn_conv else None
+        vw_w = _extract_frozen_plain(getattr(v_sconv, "weight_proj", None), dtype) if can_fuse_dyn_conv else None
+        scalings = (q_lora[3], k_lora[3], v_lora[3], r_lora[3])
+        if g_w is not None and kw_w is not None and vw_w is not None:
+            w_cat = _cached_packed_weights(
+                attn,
+                _PACKED_QKVRSGKVW_ATTR,
+                (q_lora[0], k_lora[0], v_lora[0], r_lora[0], s_w, g_w, kw_w, vw_w),
+            )
+            sizes = (
+                q_lora[0].shape[0],
+                k_lora[0].shape[0],
+                v_lora[0].shape[0],
+                r_lora[0].shape[0],
+                s_w.shape[0],
+                g_w.shape[0],
+                kw_w.shape[0],
+                vw_w.shape[0],
+            )
+            q_raw, k_raw, v_raw, r_raw, s_raw, g_raw, kw_raw, vw_raw = _FusedMultiLoRALinearFn.apply(
+                q_in,
+                w_cat,
+                sizes,
+                scalings,
+                q_lora[1],
+                k_lora[1],
+                v_lora[1],
+                r_lora[1],
+                q_lora[2],
+                k_lora[2],
+                v_lora[2],
+                r_lora[2],
+            )
+            if pos_ids is not None and pos_ids.dim() == 2 and pos_ids.shape[0] == 1:
+                cached_r = getattr(pos_ids, _RESTARTS_ATTR, None)
+                conv_pos = pos_ids if (cached_r is None or cached_r) else None
+            else:
+                conv_pos = None
+            k_states = inkling2_dynamic_short_conv(
+                k_raw,
+                k_sconv.static_weight,
+                kw_raw.view(*input_shape, k_sconv.num_heads, k_sconv.conv_kernel_size),
+                position_ids=conv_pos,
+                conv_mask=conv_mask,
+            )
+            v_states = inkling2_dynamic_short_conv(
+                v_raw,
+                v_sconv.static_weight,
+                vw_raw.view(*input_shape, v_sconv.num_heads, v_sconv.conv_kernel_size),
+                position_ids=conv_pos,
+                conv_mask=conv_mask,
+            )
+        elif g_w is not None:
+            w_cat = _cached_packed_weights(
+                attn, _PACKED_QKVRSG_ATTR, (q_lora[0], k_lora[0], v_lora[0], r_lora[0], s_w, g_w)
+            )
+            sizes = (
+                q_lora[0].shape[0],
+                k_lora[0].shape[0],
+                v_lora[0].shape[0],
+                r_lora[0].shape[0],
+                s_w.shape[0],
+                g_w.shape[0],
+            )
+            q_raw, k_raw, v_raw, r_raw, s_raw, g_raw = _FusedMultiLoRALinearFn.apply(
+                q_in,
+                w_cat,
+                sizes,
+                scalings,
+                q_lora[1],
+                k_lora[1],
+                v_lora[1],
+                r_lora[1],
+                q_lora[2],
+                k_lora[2],
+                v_lora[2],
+                r_lora[2],
+            )
+            k_states = k_sconv(k_raw, k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+            v_states = v_sconv(v_raw, v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+        else:
+            w_cat = _cached_packed_weights(
+                attn, _PACKED_QKVRS_ATTR, (q_lora[0], k_lora[0], v_lora[0], r_lora[0], s_w)
+            )
+            sizes = (q_lora[0].shape[0], k_lora[0].shape[0], v_lora[0].shape[0], r_lora[0].shape[0], s_w.shape[0])
+            q_raw, k_raw, v_raw, r_raw, s_raw = _FusedMultiLoRALinearFn.apply(
+                q_in,
+                w_cat,
+                sizes,
+                scalings,
+                q_lora[1],
+                k_lora[1],
+                v_lora[1],
+                r_lora[1],
+                q_lora[2],
+                k_lora[2],
+                v_lora[2],
+                r_lora[2],
+            )
+            k_states = k_sconv(k_raw, k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
+            v_states = v_sconv(v_raw, v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
         k_states = attn.k_proj.norm(k_states.view(*k_states.shape[:-1], -1, attn.k_proj.head_dim)).transpose(1, 2)
-        v_states = attn.v_proj.sconv(v_raw, v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
         v_states = attn.v_proj.norm(v_states.view(*v_states.shape[:-1], -1, attn.v_proj.head_dim)).transpose(1, 2)
     else:
-        w_cat = _cached_packed_weights(attn, _PACKED_QRS_ATTR, (q_lora[0], r_lora[0], s_w))
-        sizes = (q_lora[0].shape[0], r_lora[0].shape[0], s_w.shape[0])
         scalings = (q_lora[3], r_lora[3])
-        q_raw, r_raw, s_raw = _FusedMultiLoRALinearFn.apply(
-            q_in,
-            w_cat,
-            sizes,
-            scalings,
-            q_lora[1],
-            r_lora[1],
-            q_lora[2],
-            r_lora[2],
-        )
+        if g_w is not None:
+            w_cat = _cached_packed_weights(attn, _PACKED_QRSG_ATTR, (q_lora[0], r_lora[0], s_w, g_w))
+            sizes = (q_lora[0].shape[0], r_lora[0].shape[0], s_w.shape[0], g_w.shape[0])
+            q_raw, r_raw, s_raw, g_raw = _FusedMultiLoRALinearFn.apply(
+                q_in,
+                w_cat,
+                sizes,
+                scalings,
+                q_lora[1],
+                r_lora[1],
+                q_lora[2],
+                r_lora[2],
+            )
+        else:
+            w_cat = _cached_packed_weights(attn, _PACKED_QRS_ATTR, (q_lora[0], r_lora[0], s_w))
+            sizes = (q_lora[0].shape[0], r_lora[0].shape[0], s_w.shape[0])
+            q_raw, r_raw, s_raw = _FusedMultiLoRALinearFn.apply(
+                q_in,
+                w_cat,
+                sizes,
+                scalings,
+                q_lora[1],
+                r_lora[1],
+                q_lora[2],
+                r_lora[2],
+            )
         k_states = attn.k_proj(k_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
         v_states = attn.v_proj(v_in, cache=None, conv_mask=conv_mask, cache_offset=0, **extra_kwargs)
 
@@ -763,6 +1200,13 @@ def _fast_attention_forward(
     rpb = attn.relative_position_bias
     rel_states = rpb.norm(r_raw.view(*input_shape, rpb.num_heads, -1), pos_ids)
     position_bias = (rel_states @ rpb.proj).transpose(1, 2)
+    if (
+        torch.is_grad_enabled()
+        and position_bias.is_cuda
+        and (position_bias.shape[0] * position_bias.shape[2] > 1024)
+        and not torch.compiler.is_compiling()
+    ):
+        position_bias._inkling2_rel_source = (rel_states.detach(), rpb.proj.detach())
     sinks = s_raw.transpose(1, 2).unsqueeze(-1)
 
     attn_out, _ = inkling2_relative_flex_attention(
@@ -777,6 +1221,8 @@ def _fast_attention_forward(
         sinks=sinks,
         position_ids=pos_ids,
     )
+    if g_raw is not None:
+        return _fast_linear(o_lin, inkling2_sigmoid_gate_mul(attn_out.reshape(*input_shape, -1), g_raw))
     return attn.o_proj(attn_out.reshape(*input_shape, -1), q_in)
 
 
@@ -949,20 +1395,26 @@ def _decoder_layer_forward(upstream):
 def _selective_gc_skip_set(model: nn.Module, n_tokens: int, seq_len: int, device: torch.device) -> set[int]:
     """Choose which decoder-layer call indices can skip gradient checkpointing on CUDA without risking OOM.
 
-    Always returns an empty set for ``n_tokens >= 8192`` so 8k/16k/32k retain full checkpointing. Prioritizes
+    Always returns an empty set for ``n_tokens > 8192`` so 16k/32k retain full checkpointing. Prioritizes
     skipping full-attention passes when ``seq_len > 1024`` (heaviest to recompute) and sliding-attention passes
-    when ``seq_len <= 1024`` (lowest VRAM per pass), keeping an 8.5 GiB safety margin below total device VRAM.
+    when ``seq_len <= 1024`` (lowest VRAM per pass), using per-layer-type empirical activation costs (sliding
+    vs full) with a 5.0 GiB safety margin below total device VRAM.
     """
-    if n_tokens >= 8192 or n_tokens <= 0 or not env_flag("HALO_INKLING2_SELECTIVE_GC", default=True):
+    if n_tokens > 8192 or n_tokens <= 0 or not env_flag("HALO_INKLING2_SELECTIVE_GC", default=True):
         return set()
     total_gib = torch.cuda.get_device_properties(device).total_memory / 2**30
+    cap_gib = env_float("HALO_INKLING2_SELECTIVE_GC_MAX_GIB", default=0.0)
+    if cap_gib > 0.0:
+        total_gib = min(total_gib, cap_gib)
     alloc_gib = torch.cuda.memory_allocated(device) / 2**30
-    budget_gib = max(0.0, total_gib - alloc_gib - 8.5)
-    # Empirically ~0.305 GiB per uncheckpointed pass per 1,024 tokens with our fused Triton kernels.
-    cost_per_pass = 0.305 * (n_tokens / 1024.0)
-    n_skip = int(budget_gib / max(cost_per_pass, 0.05))
-    if n_skip <= 0:
+    budget_gib = max(0.0, total_gib - alloc_gib - 5.0)
+    if budget_gib <= 0.0:
         return set()
+    scale = n_tokens / 1024.0
+    # Empirical per-pass activation footprint with fused frozen MoE + rel_logits compression:
+    # sliding passes (~0.210 GiB/1k tok) have 1 input norm vs 3 on full passes (~0.240 GiB/1k tok).
+    cost_sliding = 0.210 * scale
+    cost_full = 0.240 * scale
     cfg = model.config
     n_layers = int(cfg.num_hidden_layers)
     loop_start = int(getattr(cfg, "loop_layer_index_start", 0))
@@ -984,12 +1436,17 @@ def _selective_gc_skip_set(model: nn.Module, n_tokens: int, seq_len: int, device
         is_full = i < len(layer_types) and layer_types[i] == "hybrid"
         schedule.append((call_idx, is_full))
         call_idx += 1
-    if n_skip >= len(schedule):
-        return {c for c, _ in schedule}
-    full_calls = [c for c, is_full in schedule if is_full]
-    sliding_calls = [c for c, is_full in schedule if not is_full]
+    full_calls = [(c, True) for c, is_full in schedule if is_full]
+    sliding_calls = [(c, False) for c, is_full in schedule if not is_full]
     ordered = (full_calls + sliding_calls) if seq_len > 1024 else (sliding_calls + full_calls)
-    return set(ordered[:n_skip])
+    selected: set[int] = set()
+    spent = 0.0
+    for c, is_full in ordered:
+        cost = cost_full if is_full else cost_sliding
+        if spent + cost <= budget_gib:
+            selected.add(c)
+            spent += cost
+    return selected
 
 
 def _loop_text_model_forward(upstream):
@@ -1005,7 +1462,10 @@ def _loop_text_model_forward(upstream):
             and pos_ids.shape[0] * pos_ids.shape[1] >= 8192
             and getattr(pos_ids, _RESTARTS_ATTR, None) is None
         ):
-            setattr(pos_ids, _RESTARTS_ATTR, pos_ids.shape[-1] > 1 and bool((pos_ids[..., 1:] == 0).any()))
+            if torch.cuda.is_current_stream_capturing():
+                setattr(pos_ids, _RESTARTS_ATTR, pos_ids.shape[-1] > 1)
+            else:
+                setattr(pos_ids, _RESTARTS_ATTR, pos_ids.shape[-1] > 1 and bool((pos_ids[..., 1:] == 0).any()))
         active_gc = (
             self.gradient_checkpointing
             and self.training

@@ -10,11 +10,36 @@ import triton.language as tl
 
 _RCP_LN2_F = 1.4426950408889634
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
-# Tuned for Hopper/Blackwell SM90+ D=128: 8 warps + 3 stages for fwd; narrower BN=32 + 3 stages for bwd.
+# Tuned for Hopper/Blackwell SM90+ D=128: BM=64x64 + 8 warps + 3 stages for fwd; BN=32 + 3 stages for bwd.
 _BM_FWD = 64
 _BN_FWD = 64
 _BM_BWD = 64
 _BN_BWD = 32
+
+_DOC_BOUNDS_ATTR = "_inkling2_doc_bounds"
+
+
+def _doc_bounds(doc_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-token ``(doc_start, doc_end)`` bounds for contiguous packed ``doc_ids`` ``[B, S]``."""
+    compiling = torch.compiler.is_compiling()
+    if not compiling:
+        cached = getattr(doc_t, _DOC_BOUNDS_ATTR, None)
+        if cached is not None and cached[0].device == doc_t.device:
+            return cached
+    b, s = doc_t.shape
+    pos = torch.arange(s, device=doc_t.device, dtype=torch.int32).unsqueeze(0).expand(b, s)
+    is_start = torch.ones((b, s), dtype=torch.bool, device=doc_t.device)
+    if s > 1:
+        is_start[:, 1:] = doc_t[:, 1:] != doc_t[:, :-1]
+    doc_start = torch.where(is_start, pos, -1).cummax(dim=-1).values.contiguous()
+
+    is_end = torch.ones((b, s), dtype=torch.bool, device=doc_t.device)
+    if s > 1:
+        is_end[:, :-1] = doc_t[:, :-1] != doc_t[:, 1:]
+    doc_end = (torch.where(is_end, pos, s).flip(-1).cummin(dim=-1).values.flip(-1) + 1).contiguous()
+    if not compiling:
+        setattr(doc_t, _DOC_BOUNDS_ATTR, (doc_start, doc_end))
+    return doc_start, doc_end
 
 
 @triton.jit
@@ -25,6 +50,7 @@ def _inkling2_flash_fwd_kernel(
     rel_ptr,
     sink_ptr,
     doc_ptr,
+    doc_start_ptr,
     pad_ptr,
     out_ptr,
     lse_ptr,
@@ -108,7 +134,10 @@ def _inkling2_flash_fwd_kernel(
     k_lo = 0
     if window > 0:
         k_lo = tl.maximum(0, q_start - window + 1)
-        k_lo = (k_lo // bn) * bn
+    if has_doc:
+        k_doc_lo = tl.load(doc_start_ptr + b * stride_db + tl.minimum(q_start, seq_len - 1) * stride_ds)
+        k_lo = tl.maximum(k_lo, k_doc_lo)
+    k_lo = (k_lo // bn) * bn
     k_hi = tl.minimum(seq_len, q_start + bm)
 
     k_base = k_ptr + b * stride_kb + hkv * stride_kh
@@ -176,6 +205,7 @@ def _inkling2_flash_bwd_dq_kernel(
     rel_ptr,
     sink_ptr,
     doc_ptr,
+    doc_start_ptr,
     pad_ptr,
     out_ptr,
     do_ptr,
@@ -279,7 +309,10 @@ def _inkling2_flash_bwd_dq_kernel(
     k_lo = 0
     if window > 0:
         k_lo = tl.maximum(0, q_start - window + 1)
-        k_lo = (k_lo // bn) * bn
+    if has_doc:
+        k_doc_lo = tl.load(doc_start_ptr + b * stride_db + tl.minimum(q_start, seq_len - 1) * stride_ds)
+        k_lo = tl.maximum(k_lo, k_doc_lo)
+    k_lo = (k_lo // bn) * bn
     k_hi = tl.minimum(seq_len, q_start + bm)
 
     k_base = k_ptr + b * stride_kb + hkv * stride_kh
@@ -350,6 +383,7 @@ def _inkling2_flash_bwd_dkdv_kernel(
     v_ptr,
     rel_ptr,
     doc_ptr,
+    doc_end_ptr,
     pad_ptr,
     do_ptr,
     lse_ptr,
@@ -431,6 +465,10 @@ def _inkling2_flash_bwd_dkdv_kernel(
     q_hi = seq_len
     if window > 0:
         q_hi = tl.minimum(seq_len, k_start + bn - 1 + window)
+    if has_doc:
+        k_last = tl.minimum(k_start + bn - 1, seq_len - 1)
+        q_doc_hi = tl.load(doc_end_ptr + b * stride_db + k_last * stride_ds)
+        q_hi = tl.minimum(q_hi, q_doc_hi)
 
     for grp in range(g):
         hq = hkv * g + grp
@@ -526,6 +564,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
         q = _ensure_last_contiguous(q)
         k = _ensure_last_contiguous(k)
         v = _ensure_last_contiguous(v)
+        rel_src = getattr(rel_logits, "_inkling2_rel_source", None)
         rel_logits = _ensure_last_contiguous(rel_logits)
         sinks = _ensure_last_contiguous(sinks)
 
@@ -542,9 +581,12 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
         has_doc = doc_ids is not None
         if has_doc:
             doc_t = doc_ids.to(device=q.device, dtype=torch.int32).contiguous()
+            doc_start, doc_end = _doc_bounds(doc_t)
             stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
         else:
             doc_t = sinks
+            doc_start = sinks
+            doc_end = sinks
             stride_db, stride_ds = 0, 0
 
         has_pad = key_padding_mask is not None
@@ -563,6 +605,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             rel_logits,
             sinks,
             doc_t,
+            doc_start,
             pad_t,
             out,
             lse,
@@ -611,14 +654,32 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             num_warps=8,
             num_stages=3,
         )
-        ctx.save_for_backward(q, k, v, rel_logits, sinks, out, lse, doc_t if has_doc else None, pad_t if has_pad else None)
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            None if rel_src is not None else rel_logits,
+            rel_src[0] if rel_src is not None else None,
+            rel_src[1] if rel_src is not None else None,
+            sinks,
+            out,
+            lse,
+            doc_t if has_doc else None,
+            doc_start if has_doc else None,
+            doc_end if has_doc else None,
+            pad_t if has_pad else None,
+        )
         ctx.scale = scale
         ctx.sliding_window = sliding_window
         return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        q, k, v, rel_logits, sinks, out, lse, doc_t, pad_t = ctx.saved_tensors
+        q, k, v, rel_logits, rel_states_det, rel_proj_det, sinks, out, lse, doc_t, doc_start, doc_end, pad_t = (
+            ctx.saved_tensors
+        )
+        if rel_logits is None:
+            rel_logits = _ensure_last_contiguous((rel_states_det @ rel_proj_det).transpose(1, 2))
         do = grad_out.contiguous()
 
         batch, h_q, seq_len, head_dim = q.shape
@@ -632,6 +693,8 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             stride_db, stride_ds = doc_t.stride(0), doc_t.stride(1)
         else:
             doc_t = sinks
+            doc_start = sinks
+            doc_end = sinks
             stride_db, stride_ds = 0, 0
 
         has_pad = pad_t is not None
@@ -655,6 +718,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             rel_logits,
             sinks,
             doc_t,
+            doc_start,
             pad_t,
             out,
             do,
@@ -715,6 +779,7 @@ class _Inkling2FlashAttentionFn(torch.autograd.Function):
             v,
             rel_logits,
             doc_t,
+            doc_end,
             pad_t,
             do,
             lse,

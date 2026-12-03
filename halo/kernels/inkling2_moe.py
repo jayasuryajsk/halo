@@ -14,8 +14,10 @@ from halo.kernels.inkling2_swiglu import (
 )
 from halo.kernels.inkling2_swiglu import (
     _softcapped_swiglu_bwd_kernel,
+    _softcapped_swiglu_bwd_with_act_kernel,
     _softcapped_swiglu_fwd_kernel,
 )
+from halo.kernels.moe_route_sort import fast_moe_route_sort
 
 _BLOCK_H = 1024
 
@@ -295,13 +297,17 @@ class _FusedFrozenMoEFn(torch.autograd.Function):
         n_tokens, hidden_size = hidden_states.shape
 
         with torch.no_grad():
-            expert_ids = top_k_index.reshape(-1).to(torch.int32)
-            expert_ids_g, perm = torch.sort(expert_ids)
-            n_slots = perm.size(0)
-            inv_perm = torch.empty_like(perm)
-            inv_perm[perm] = torch.arange(n_slots, device=device, dtype=perm.dtype)
-            tokens_per_expert = torch.bincount(expert_ids_g, minlength=num_experts)
-            offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+            if top_k_index.is_cuda and num_experts <= 512 and top_k <= 64:
+                perm, inv_perm, offsets = fast_moe_route_sort(top_k_index, num_experts)
+                n_slots = perm.size(0)
+            else:
+                expert_ids = top_k_index.reshape(-1).to(torch.int32)
+                expert_ids_g, perm = torch.sort(expert_ids)
+                n_slots = perm.size(0)
+                inv_perm = torch.empty_like(perm)
+                inv_perm[perm] = torch.arange(n_slots, device=device, dtype=perm.dtype)
+                tokens_per_expert = torch.bincount(expert_ids_g, minlength=num_experts)
+                offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
 
         inp = hidden_states.to(w_dtype) if orig_dtype != w_dtype else hidden_states
         if inp.stride(-1) != 1:
@@ -433,6 +439,237 @@ class _FusedFrozenMoEFn(torch.autograd.Function):
         return dx_out, dw_out, None, None, None, None, None, None
 
 
+class _FusedTrainableMoEFn(torch.autograd.Function):
+    """Single-autograd-node fused MoE for full-parameter trainable experts.
+
+    Eliminates saving ``gathered`` (302 MB/layer@8k) and ``activated`` (117 MB/layer@8k),
+    fuses ``activated`` recomputation into ``_softcapped_swiglu_bwd_with_act_kernel`` at
+    zero extra HBM reads, eliminates ``chunk`` backward's ``torch.cat`` copy, and computes
+    ``d_gate_up_proj`` and ``d_down_proj`` directly in contiguous ``[E, M, K]`` layout
+    (eliminating 46 GB/step of non-contiguous transpose copies before Adafactor).
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        top_k_index: torch.Tensor,
+        gate_up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        num_experts: int,
+        gate_cap: float,
+        up_cap: float,
+    ) -> torch.Tensor:
+        device = hidden_states.device
+        orig_dtype = hidden_states.dtype
+        w_dtype = gate_up_proj.dtype
+        top_k = top_k_index.shape[-1]
+        n_tokens, hidden_size = hidden_states.shape
+
+        with torch.no_grad():
+            if top_k_index.is_cuda and num_experts <= 512 and top_k <= 64:
+                perm, inv_perm, offsets = fast_moe_route_sort(top_k_index, num_experts)
+                n_slots = perm.size(0)
+            else:
+                expert_ids = top_k_index.reshape(-1).to(torch.int32)
+                expert_ids_g, perm = torch.sort(expert_ids)
+                n_slots = perm.size(0)
+                inv_perm = torch.empty_like(perm)
+                inv_perm[perm] = torch.arange(n_slots, device=device, dtype=perm.dtype)
+                tokens_per_expert = torch.bincount(expert_ids_g, minlength=num_experts)
+                offsets = torch.cumsum(tokens_per_expert, dim=0, dtype=torch.int32)
+
+        inp = hidden_states.to(w_dtype) if orig_dtype != w_dtype else hidden_states
+        if inp.stride(-1) != 1:
+            inp = inp.contiguous()
+
+        gathered = torch.empty((n_slots, hidden_size), device=device, dtype=w_dtype)
+        if n_slots > 0 and hidden_size > 0:
+            _moe_gather_fwd_kernel[(n_slots, triton.cdiv(hidden_size, _BLOCK_H))](
+                inp, perm, gathered, inp.stride(0), gathered.stride(0),
+                hidden_size=hidden_size, top_k=top_k, block_h=_BLOCK_H, num_warps=4,
+            )
+
+        gate_up = _grouped_mm_call(gathered, gate_up_proj.transpose(-2, -1), offsets)
+        del gathered
+
+        inter_size = gate_up.shape[1] // 2
+        activated = torch.empty((n_slots, inter_size), device=device, dtype=w_dtype)
+        if n_slots > 0 and inter_size > 0:
+            _softcapped_swiglu_fwd_kernel[(n_slots, triton.cdiv(inter_size, _SWIGLU_BLOCK_COLS))](
+                gate_up[:, :inter_size],
+                gate_up[:, inter_size:],
+                activated,
+                gate_up.stride(0),
+                gate_up.stride(0),
+                activated.stride(0),
+                inter_size,
+                gate_cap=gate_cap,
+                up_cap=up_cap,
+                inv_gate_cap=1.0 / gate_cap,
+                inv_up_cap=1.0 / up_cap,
+                block_cols=_SWIGLU_BLOCK_COLS,
+                num_warps=4,
+            )
+
+        proj_out = _grouped_mm_call(activated, down_proj.transpose(-2, -1), offsets)
+        del activated
+
+        w = top_k_weights.contiguous()
+        out = torch.empty((n_tokens, hidden_size), device=device, dtype=w_dtype)
+        if n_tokens > 0 and hidden_size > 0:
+            _moe_weighted_combine_fwd_kernel[(n_tokens, triton.cdiv(hidden_size, _BLOCK_H))](
+                proj_out, w, inv_perm, out,
+                proj_out.stride(0), w.stride(0), w.stride(1), out.stride(0),
+                hidden_size=hidden_size, top_k=top_k, block_h=_BLOCK_H, num_warps=4,
+            )
+
+        need_dw = top_k_weights.requires_grad
+        ctx.save_for_backward(
+            inp,
+            gate_up,
+            proj_out if need_dw else None,
+            w,
+            perm,
+            inv_perm,
+            offsets,
+            gate_up_proj,
+            down_proj,
+        )
+        ctx.n_tokens = n_tokens
+        ctx.hidden_size = hidden_size
+        ctx.inter_size = inter_size
+        ctx.top_k = top_k
+        ctx.gate_cap = gate_cap
+        ctx.up_cap = up_cap
+        ctx.orig_dtype = orig_dtype
+        ctx.w_dtype = w_dtype
+        ctx.weights_dtype = top_k_weights.dtype
+        return out if orig_dtype == w_dtype else out.to(orig_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        inp, gate_up, proj_out, w, perm, inv_perm, offsets, gate_up_proj, down_proj = ctx.saved_tensors
+        do = grad_out.to(ctx.w_dtype) if grad_out.dtype != ctx.w_dtype else grad_out
+        if do.stride(-1) != 1:
+            do = do.contiguous()
+        n_slots = perm.shape[0]
+        n_tokens = ctx.n_tokens
+        hidden_size = ctx.hidden_size
+        inter_size = ctx.inter_size
+        need_dx = bool(ctx.needs_input_grad[0])
+        need_dw = bool(ctx.needs_input_grad[1])
+        need_dgu = bool(ctx.needs_input_grad[3])
+        need_ddown = bool(ctx.needs_input_grad[4])
+
+        dproj = torch.empty((n_slots, hidden_size), device=do.device, dtype=ctx.w_dtype)
+        if need_dw:
+            dw = torch.empty((n_tokens, ctx.top_k), device=do.device, dtype=torch.float32)
+            p_ptr, stride_ps, stride_dwt, stride_dwk = proj_out, proj_out.stride(0), dw.stride(0), dw.stride(1)
+        else:
+            dw, p_ptr, stride_ps, stride_dwt, stride_dwk = w, dproj, dproj.stride(0), 0, 0
+
+        if n_slots > 0 and hidden_size > 0:
+            _moe_weighted_combine_bwd_kernel[(n_slots,)](
+                do, p_ptr, w, perm, dproj, dw,
+                do.stride(0), stride_ps, w.stride(0), w.stride(1),
+                dproj.stride(0), stride_dwt, stride_dwk,
+                hidden_size=hidden_size, top_k=ctx.top_k, need_dw=need_dw,
+                block_h=_BLOCK_H, num_warps=4,
+            )
+
+        d_act = _grouped_mm_call(dproj, down_proj, offsets)
+
+        d_gate_up = torch.empty_like(gate_up)
+        if need_ddown:
+            activated = torch.empty((n_slots, inter_size), device=do.device, dtype=ctx.w_dtype)
+            if n_slots > 0 and inter_size > 0:
+                _softcapped_swiglu_bwd_with_act_kernel[(n_slots, triton.cdiv(inter_size, _SWIGLU_BLOCK_COLS))](
+                    d_act,
+                    gate_up[:, :inter_size],
+                    gate_up[:, inter_size:],
+                    d_gate_up[:, :inter_size],
+                    d_gate_up[:, inter_size:],
+                    activated,
+                    d_act.stride(0),
+                    gate_up.stride(0),
+                    gate_up.stride(0),
+                    d_gate_up.stride(0),
+                    d_gate_up.stride(0),
+                    activated.stride(0),
+                    inter_size,
+                    gate_cap=ctx.gate_cap,
+                    up_cap=ctx.up_cap,
+                    inv_gate_cap=1.0 / ctx.gate_cap,
+                    inv_up_cap=1.0 / ctx.up_cap,
+                    block_cols=_SWIGLU_BLOCK_COLS,
+                    num_warps=4,
+                )
+            d_down_proj = (
+                _grouped_mm_call(dproj.transpose(-2, -1), activated, offsets)
+                if n_slots > 0
+                else torch.zeros_like(down_proj)
+            )
+            del activated
+        else:
+            if n_slots > 0 and inter_size > 0:
+                _softcapped_swiglu_bwd_kernel[(n_slots, triton.cdiv(inter_size, _SWIGLU_BLOCK_COLS))](
+                    d_act,
+                    gate_up[:, :inter_size],
+                    gate_up[:, inter_size:],
+                    d_gate_up[:, :inter_size],
+                    d_gate_up[:, inter_size:],
+                    d_act.stride(0),
+                    gate_up.stride(0),
+                    gate_up.stride(0),
+                    d_gate_up.stride(0),
+                    d_gate_up.stride(0),
+                    inter_size,
+                    gate_cap=ctx.gate_cap,
+                    up_cap=ctx.up_cap,
+                    inv_gate_cap=1.0 / ctx.gate_cap,
+                    inv_up_cap=1.0 / ctx.up_cap,
+                    block_cols=_SWIGLU_BLOCK_COLS,
+                    num_warps=4,
+                )
+            d_down_proj = None
+        del dproj, d_act
+
+        if need_dgu:
+            gathered = torch.empty((n_slots, hidden_size), device=do.device, dtype=ctx.w_dtype)
+            if n_slots > 0 and hidden_size > 0:
+                _moe_gather_fwd_kernel[(n_slots, triton.cdiv(hidden_size, _BLOCK_H))](
+                    inp, perm, gathered, inp.stride(0), gathered.stride(0),
+                    hidden_size=hidden_size, top_k=ctx.top_k, block_h=_BLOCK_H, num_warps=4,
+                )
+            d_gate_up_proj = (
+                _grouped_mm_call(d_gate_up.transpose(-2, -1), gathered, offsets)
+                if n_slots > 0
+                else torch.zeros_like(gate_up_proj)
+            )
+            del gathered
+        else:
+            d_gate_up_proj = None
+
+        if need_dx:
+            d_gathered = _grouped_mm_call(d_gate_up, gate_up_proj, offsets)
+            dx = torch.empty((n_tokens, hidden_size), device=do.device, dtype=ctx.w_dtype)
+            if n_tokens > 0 and hidden_size > 0:
+                _moe_gather_bwd_kernel[(n_tokens, triton.cdiv(hidden_size, _BLOCK_H))](
+                    d_gathered, inv_perm, dx, d_gathered.stride(0), dx.stride(0),
+                    hidden_size=hidden_size, top_k=ctx.top_k, block_h=_BLOCK_H, num_warps=4,
+                )
+            del d_gathered
+            dx_out = dx if ctx.orig_dtype == ctx.w_dtype else dx.to(ctx.orig_dtype)
+        else:
+            dx_out = None
+        del d_gate_up
+
+        dw_out = dw.to(ctx.weights_dtype) if need_dw else None
+        return dx_out, dw_out, None, d_gate_up_proj, d_down_proj, None, None, None
+
+
 def inkling2_grouped_moe_forward(
     hidden_states: torch.Tensor,
     top_k_index: torch.Tensor,
@@ -446,14 +683,14 @@ def inkling2_grouped_moe_forward(
     up_cap: float | None = None,
 ) -> torch.Tensor:
     """Fused-gather + grouped_mm + SoftcappedSwiGLU + grouped_mm + fused-weighted-combine.
-    Uses the single-node zero-saved-input fast path when expert weights are frozen."""
-    if (
-        gate_cap is not None
-        and up_cap is not None
-        and not gate_up_proj.requires_grad
-        and not down_proj.requires_grad
-    ):
-        return _FusedFrozenMoEFn.apply(
+    Uses single-node zero-saved-intermediate fast paths for both frozen and trainable experts."""
+    if gate_cap is not None and up_cap is not None:
+        fn_cls = (
+            _FusedFrozenMoEFn
+            if (not gate_up_proj.requires_grad and not down_proj.requires_grad)
+            else _FusedTrainableMoEFn
+        )
+        return fn_cls.apply(
             hidden_states,
             top_k_weights,
             top_k_index,
