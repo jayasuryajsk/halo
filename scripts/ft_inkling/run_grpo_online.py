@@ -163,10 +163,13 @@ def _collect_verified_winners(
 
         if passing:
             n_solved_probs += 1
-            # Keep the top-K FASTEST verified solutions per problem!
-            passing.sort(key=lambda x: x[0], reverse=True)
+            # Prefer genuinely fast (>1.05x) solutions over marginal 1.00x noise when available
+            strong = [x for x in passing if x[0] >= 1.05]
+            pool = strong if strong else passing
+            # Concise-Thinking + Speed-Weighted RLVR ranking (rewards fast kernels AND sharp, non-rambling reasoning)
+            pool.sort(key=lambda x: x[0] / (1.0 + 0.40 * (len(x[1]) / 2048.0)), reverse=True)
             msgs = build_prompt(prob)
-            for spd, c_ids, comp_txt in passing[:keep_top_k]:
+            for spd, c_ids, comp_txt in pool[:keep_top_k]:
                 speedups_winners.append(spd)
                 # FuSE native pre-tokenized SFT format: exact input_ids + masked labels (-100 on prompt)
                 input_ids = p_ids + c_ids
@@ -179,6 +182,7 @@ def _collect_verified_winners(
                         "category": prob.category,
                         "mode": prob.mode,
                         "speedup": round(spd, 4),
+                        "completion_tokens": len(c_ids),
                         "messages": msgs + [{"role": "assistant", "content": comp_txt}],
                     }
                 )
@@ -233,10 +237,88 @@ def _collect_verified_winners(
     return stats
 
 
+def _collect_general_anchor_traces(
+    base_model_path: str,
+    n_anchors: int,
+    *,
+    batch_size: int,
+    reasoning_effort: str,
+    seed: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Generate verified on-policy general reasoning anchor traces (disjoint MMLU-Pro validation split)
+    to prevent any general-capability drift during full-parameter kernel specialization."""
+    if n_anchors <= 0:
+        return [], []
+    from datasets import load_dataset
+    from scripts.ft_inkling.eval_general_regression import _extract_choice
+
+    # Use MMLU-Pro validation split (70 questions — 100% disjoint from test split used in eval_general_regression!)
+    ds = load_dataset("TIGER-Lab/MMLU-Pro", split="validation")
+    rows = [ds[i] for i in range(min(n_anchors * 2, len(ds)))]
+    model, tokenizer = _load_model_and_tokenizer(base_model_path)
+    prompts: list[str] = []
+    msg_lists: list[list[dict[str, str]]] = []
+    for r in rows:
+        opts = "\n".join(f"({chr(65 + idx)}) {opt}" for idx, opt in enumerate(r["options"]))
+        msgs = [
+            {
+                "role": "system",
+                "content": "Answer the multiple-choice question accurately. End with `Answer: <LETTER>`.",
+            },
+            {"role": "user", "content": f"{r['question']}\n\n{opts}"},
+        ]
+        msg_lists.append(msgs)
+        prompts.append(_format_prompt(tokenizer, msgs, reasoning_effort))
+
+    tok_rows: list[dict[str, Any]] = []
+    msg_rows: list[dict[str, Any]] = []
+    for start in range(0, len(prompts), min(batch_size, 36)):
+        p_ids_b, c_ids_b, c_txt_b = _generate_batch_with_ids(
+            model,
+            tokenizer,
+            prompts[start : start + min(batch_size, 36)],
+            max_new_tokens=1536,
+            temperature=0.0,
+            seed=seed + 777 + start,
+        )
+        for j, (p_ids, c_ids, c_txt) in enumerate(zip(p_ids_b, c_ids_b, c_txt_b, strict=True)):
+            r = rows[start + j]
+            pred = _extract_choice(c_txt, len(r["options"]))
+            gold = str(r["answer"]).strip().upper()
+            if pred == gold:
+                tok_rows.append({"input_ids": p_ids + c_ids, "labels": [-100] * len(p_ids) + c_ids})
+                msg_rows.append(
+                    {
+                        "problem_id": f"mmlu_pro_val_{start + j}",
+                        "category": "general_anchor",
+                        "mode": "anchor",
+                        "speedup": 1.0,
+                        "messages": msg_lists[start + j] + [{"role": "assistant", "content": c_txt}],
+                    }
+                )
+                if len(tok_rows) >= n_anchors:
+                    break
+        if len(tok_rows) >= n_anchors:
+            break
+
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print(f"[rlvr-anchor] Collected {len(tok_rows)} verified general reasoning anchor traces (disjoint val split)", flush=True)
+    return tok_rows, msg_rows
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Online GPU-Verified Expert Iteration (ReST-EM) on Halo + FuSE v1")
-    ap.add_argument("--model", required=True, help="Starting HF checkpoint path")
-    ap.add_argument("--output-dir", required=True, help="Output directory for rounds & final HF export")
+    ap.add_argument("--model", required=True, help="Starting HF checkpoint path or repo id")
+    ap.add_argument("--base-model", default="thinkingmachines/Inkling-2-Mini", help="Base model for general anchor replay")
+    ap.add_argument("--output-dir", required=True, help="Output directory for metadata/winners (e.g. /outputs/runs/...)")
+    ap.add_argument("--local-train-dir", default="/tmp/fuse_rlvr_train", help="Fast local NVMe dir for FuSE checkpoints & export")
+    ap.add_argument("--hub-repo", default="", help="Optional private HF model repo id to upload exported final/ weights")
+    ap.add_argument("--prev-winners", default="", help="Optional previous round winners.jsonl to combine with new winners")
+    ap.add_argument("--prev-winners-messages", default="", help="Optional previous round winners_messages.jsonl")
+    ap.add_argument("--train-from-base", action="store_true", help="ReST-EM style: train from --base-model on cumulative winners to prevent drift")
+    ap.add_argument("--anchor-general", type=int, default=0, help="Number of verified disjoint general-reasoning anchor traces to mix in")
     ap.add_argument("--rounds", type=int, default=1)
     ap.add_argument(
         "--train-pool",
@@ -244,19 +326,20 @@ def main() -> int:
         choices=("disjoint", "kb_train", "mixed"),
         help="Training problem pool: disjoint (72 standalone ops), kb_train (150 KernelBench L1+L2), or mixed (222 ops)",
     )
+    ap.add_argument("--problem-offset", type=int, default=0, help="Start offset into the ordered training pool")
     ap.add_argument("--problems-per-round", type=int, default=222)
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--keep-top-k", type=int, default=2)
-    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--batch-size", type=int, default=54)
     ap.add_argument("--temperature", type=float, default=0.7)
-    ap.add_argument("--max-new-tokens", type=int, default=3584)
+    ap.add_argument("--max-new-tokens", type=int, default=4096)
     ap.add_argument("--reasoning-effort", default="low")
-    ap.add_argument("--lr", type=float, default=4e-6)
-    ap.add_argument("--steps-per-round", type=int, default=24)
+    ap.add_argument("--lr", type=float, default=3.5e-6)
+    ap.add_argument("--steps-per-round", type=int, default=36)
     ap.add_argument("--chunk-tokens", type=int, default=8192)
-    ap.add_argument("--rsi-version", type=int, default=2, choices=(0, 1, 2), help="FUSE_RSI_KERNELS generation (0=v0, 1=v1, 2=v2)")
+    ap.add_argument("--rsi-version", type=int, default=1, choices=(0, 1, 2), help="FUSE_RSI_KERNELS generation (0=v0, 1=v1, 2=v2)")
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--timeout", type=float, default=35.0)
+    ap.add_argument("--timeout", type=float, default=50.0)
     args = ap.parse_args()
 
     out_root = Path(args.output_dir)
@@ -299,11 +382,15 @@ def main() -> int:
     for r_idx in range(1, args.rounds + 1):
         round_dir = out_root / f"round_{r_idx}"
         round_dir.mkdir(parents=True, exist_ok=True)
-        n_pick = min(args.problems_per_round, len(all_problems))
-        chosen = all_problems[:n_pick]
+        end_idx = min(args.problem_offset + args.problems_per_round, len(all_problems))
+        chosen = all_problems[args.problem_offset : end_idx]
         winners_jsonl = round_dir / "winners.jsonl"
 
-        print(f"\n=== ONLINE GPU-VERIFIED RLVR (ReST-EM) ROUND {r_idx}/{args.rounds} (model={cur_model}) ===", flush=True)
+        print(
+            f"\n=== ONLINE GPU-VERIFIED RLVR (ReST-EM) ROUND {r_idx}/{args.rounds} "
+            f"(model={cur_model}, slice={args.problem_offset}:{end_idx} -> {len(chosen)} probs) ===",
+            flush=True,
+        )
         r_stats = _collect_verified_winners(
             cur_model,
             chosen,
@@ -321,18 +408,59 @@ def main() -> int:
             print(f"[rlvr] Round {r_idx}: 0 winners, stopping.", flush=True)
             break
 
-        # Compute exact 1.5-epoch step count over verified winners so we never overfit
-        fuse_out = round_dir / "fuse_run"
+        # Combine previous round winners + current round winners + optional general reasoning anchors
+        train_jsonl = round_dir / "combined_train.jsonl"
+        combined_tok_lines: list[str] = []
+        combined_msg_lines: list[str] = []
+        if args.prev_winners and Path(args.prev_winners).exists():
+            prev_lines = [ln for ln in Path(args.prev_winners).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            combined_tok_lines.extend(prev_lines)
+            print(f"[rlvr] Merged {len(prev_lines)} previous winners from {args.prev_winners}", flush=True)
+        if args.prev_winners_messages and Path(args.prev_winners_messages).exists():
+            combined_msg_lines.extend(
+                [ln for ln in Path(args.prev_winners_messages).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            )
+        new_tok_lines = [ln for ln in winners_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        combined_tok_lines.extend(new_tok_lines)
+        new_msg_path = winners_jsonl.with_name(winners_jsonl.stem + "_messages.jsonl")
+        if new_msg_path.exists():
+            combined_msg_lines.extend(
+                [ln for ln in new_msg_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            )
+
+        if args.anchor_general > 0:
+            anc_tok, anc_msg = _collect_general_anchor_traces(
+                args.base_model,
+                args.anchor_general,
+                batch_size=args.batch_size,
+                reasoning_effort=args.reasoning_effort,
+                seed=args.seed + r_idx * 31,
+            )
+            combined_tok_lines.extend(json.dumps(x) for x in anc_tok)
+            combined_msg_lines.extend(json.dumps(x) for x in anc_msg)
+
+        rng.shuffle(combined_tok_lines)
+        train_jsonl.write_text("\n".join(combined_tok_lines) + "\n", encoding="utf-8")
+        if combined_msg_lines:
+            (round_dir / "combined_train_messages.jsonl").write_text(
+                "\n".join(combined_msg_lines) + "\n", encoding="utf-8"
+            )
+        print(f"[rlvr] Final combined training traces: {len(combined_tok_lines)} -> {train_jsonl}", flush=True)
+
+        # Train on fast local NVMe so 52 GB export never hits bucket FUSE flush limits!
+        fuse_out = Path(args.local_train_dir) / f"round_{r_idx}" / "fuse_run"
+        fuse_out.mkdir(parents=True, exist_ok=True)
+        train_init_model = args.base_model if args.train_from_base else cur_model
         sft_cfg = {
             "model": {
-                "path": cur_model,
+                "path": train_init_model,
                 "dtype": "bfloat16",
                 "device_map": "cuda:0",
                 "attn_implementation": "eager",
                 "trust_remote_code": True,
             },
             "data": {
-                "train": str(winners_jsonl),
+                "train": str(train_jsonl),
                 "max_length": args.chunk_tokens,
                 "chunk_tokens": args.chunk_tokens,
                 "buckets": [args.chunk_tokens],
@@ -345,7 +473,7 @@ def main() -> int:
                 "chunks_per_step": 2,
                 "lr": args.lr,
                 "schedule": "cosine",
-                "warmup_steps": 2,
+                "warmup_steps": 3,
                 "min_lr_ratio": 0.1,
                 "weight_decay": 0.01,
                 "clip_norm": 1.0,
@@ -356,7 +484,7 @@ def main() -> int:
                 "save_every": 0,
                 "resume": False,
                 "seed": args.seed + r_idx,
-                "usd_per_hour": 6.25,
+                "usd_per_hour": 5.00,
                 "export_at_end": True,
             },
             "engine": {
@@ -370,7 +498,7 @@ def main() -> int:
             },
             "export": {
                 "dtype": "bfloat16",
-                "shard_gib": 5.0,
+                "shard_gib": 4.0,
             },
         }
         cfg_path = round_dir / "fuse_rlvr.yaml"
@@ -381,12 +509,27 @@ def main() -> int:
         if not exported_hf.exists():
             exported_hf = fuse_out / "hf"
         cur_model = str(exported_hf)
+
+        if args.hub_repo:
+            from huggingface_hub import HfApi
+
+            print(f"[rlvr] Uploading exported checkpoint {cur_model} -> {args.hub_repo}...", flush=True)
+            HfApi().upload_folder(
+                folder_path=cur_model,
+                repo_id=args.hub_repo,
+                repo_type="model",
+                commit_message=f"RLVR Round {r_idx} FuSE v{args.rsi_version} ({len(combined_tok_lines)} traces, {args.steps_per_round} steps)",
+            )
+            print(f"[rlvr] Upload to {args.hub_repo} complete!", flush=True)
+
         history.append(
             {
                 "round": r_idx,
                 "rollout": r_stats,
+                "combined_train_traces": len(combined_tok_lines),
                 "update_elapsed_s": round(time.time() - t_upd, 1),
                 "exported_hf": cur_model,
+                "hub_repo": args.hub_repo,
             }
         )
 
