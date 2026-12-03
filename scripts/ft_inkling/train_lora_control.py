@@ -47,7 +47,7 @@ def main() -> int:
         "dataset": [str(Path(args.winners_messages).resolve())],
         "conversation_field": "messages",
         "assistant_message_template": "<|message_model|>",
-        "test_size": 0.0,
+        "test_size": 0.02,
         "dataset_num_proc": 8,
         "packing": True,
         "max_length": 8192,
