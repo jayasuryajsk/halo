@@ -140,15 +140,23 @@ class _ChunkedSoftcapCEFn(torch.autograd.Function):
         d_hidden = torch.empty_like(hidden) if need_dh else None
         d_weight = torch.zeros(weight.shape, dtype=torch.float32, device=device) if need_dw else None
 
-        w_t = weight.t()
         total_loss = torch.zeros((), dtype=torch.float32, device=device)
         preds = torch.empty((n_tok,), dtype=torch.long, device=device) if return_predicted_tokens else None
         has_softcap = softcap is not None and float(softcap) > 0.0
         cap_val = float(softcap) if has_softcap else 1.0
 
-        # Reuse one [chunk, V] buffer across chunks to avoid repeated large allocations.
+        # Align the logit buffer stride to 64 elements and split any non-8-aligned vocab tail (e.g. V=200058)
+        # so the main GEMM stays 16-byte aligned and hits Hopper SM90 WGMMA instead of Ampere align2 fallback.
         eff_chunk = min(chunk_size, n_tok)
-        logits_buf = torch.empty((eff_chunk, vocab_size), dtype=dtype, device=device)
+        v_pad = ((vocab_size + 63) // 64) * 64
+        v_main = (vocab_size // 8) * 8
+        has_tail = v_main < vocab_size
+        w_main = weight[:v_main] if has_tail else weight
+        w_main_t = w_main.t()
+        w_tail = weight[v_main:] if has_tail else None
+        w_tail_t = w_tail.t() if w_tail is not None else None
+
+        logits_buf = torch.empty((eff_chunk, v_pad), dtype=dtype, device=device)
         row_losses = torch.empty((eff_chunk,), dtype=torch.float32, device=device)
         dummy_pred = torch.empty((1,), dtype=torch.long, device=device)
 
@@ -161,7 +169,11 @@ class _ChunkedSoftcapCEFn(torch.autograd.Function):
             losses_c = row_losses[:m]
             preds_c = preds[start:end] if preds is not None else dummy_pred
 
-            torch.mm(h_c, w_t, out=buf)
+            if has_tail:
+                torch.mm(h_c, w_main_t, out=buf[:, :v_main])
+                torch.mm(h_c, w_tail_t, out=buf[:, v_main:vocab_size])
+            else:
+                torch.mm(h_c, w_main_t, out=buf[:, :vocab_size])
             _softcap_ce_fwd_bwd_inplace_kernel[(m,)](
                 buf,
                 t_c,
@@ -181,10 +193,19 @@ class _ChunkedSoftcapCEFn(torch.autograd.Function):
             total_loss = total_loss + losses_c.sum()
             if need_dh:
                 assert d_hidden is not None
-                torch.mm(buf, weight, out=d_hidden[start:end])
+                dh_c = d_hidden[start:end]
+                if has_tail:
+                    torch.mm(buf[:, :v_main], w_main, out=dh_c)
+                    dh_c.addmm_(buf[:, v_main:vocab_size], w_tail)
+                else:
+                    torch.mm(buf[:, :vocab_size], w_main, out=dh_c)
             if need_dw:
                 assert d_weight is not None
-                d_weight.add_(torch.mm(buf.t(), h_c).float())
+                if has_tail:
+                    d_weight[:v_main].add_(torch.mm(buf[:, :v_main].t(), h_c).float())
+                    d_weight[v_main:].add_(torch.mm(buf[:, v_main:vocab_size].t(), h_c).float())
+                else:
+                    d_weight.add_(torch.mm(buf[:, :vocab_size].t(), h_c).float())
 
         loss = total_loss * inv_scale
         ctx.w_requires_grad = need_dw

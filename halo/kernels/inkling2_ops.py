@@ -210,6 +210,7 @@ def _dual_rmsnorm_cat_bwd_kernel(
     stride_dm,
     hidden_size: tl.constexpr,
     block_h: tl.constexpr,
+    accumulate: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     h_base = h_ptr + row * stride_h
@@ -243,8 +244,13 @@ def _dual_rmsnorm_cat_bwd_kernel(
         mv = tl.load(m_base + offs, mask=mask, other=0.0).to(tl.float32)
         dy_h = tl.load(do_base + offs, mask=mask, other=0.0).to(tl.float32)
         dy_m = tl.load(do_base + hidden_size + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(dh_base + offs, ir_h * (dy_h - (hv * ir_h) * c_h), mask=mask)
-        tl.store(dm_base + offs, ir_m * (dy_m - (mv * ir_m) * c_m), mask=mask)
+        dh_v = ir_h * (dy_h - (hv * ir_h) * c_h)
+        dm_v = ir_m * (dy_m - (mv * ir_m) * c_m)
+        if accumulate:
+            dh_v = dh_v + tl.load(dh_base + offs, mask=mask, other=0.0).to(tl.float32)
+            dm_v = dm_v + tl.load(dm_base + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dh_base + offs, dh_v, mask=mask)
+        tl.store(dm_base + offs, dm_v, mask=mask)
 
 
 class _DualRMSNormCatFn(torch.autograd.Function):
@@ -479,6 +485,167 @@ def inkling2_message_gate_mix(
     h: torch.Tensor, m: torch.Tensor, f_raw: torch.Tensor, g_raw: torch.Tensor
 ) -> torch.Tensor:
     return _MessageGateMixFn.apply(h, m, f_raw, g_raw)
+
+
+class _FusedFrozenMessageGateFn(torch.autograd.Function):
+    """Single-autograd-node fused ``MessageGate`` when ``down_proj``, ``forget_gate_proj``, and ``message_gate_proj``
+    are frozen (with or without biases, fp32 or bf16/fp16 weights). Saves only the rank-64 ``gate_h``
+    (0.25 MiB/1k tok) instead of ``gate_in`` + ``forget_raw`` + ``message_raw`` (~27 MiB/1k tok per gate =
+    ~107 MiB/1k tok saved per looped layer), eliminates ``chunk`` backward ``torch.cat`` copies, and fuses
+    ``dh``/``dm`` accumulation directly into the norm backward kernel."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        h: torch.Tensor,
+        m: torch.Tensor,
+        w_down: torch.Tensor,
+        b_down: torch.Tensor | None,
+        w_fm: torch.Tensor,
+        b_fm: torch.Tensor | None,
+        eps: float,
+    ) -> torch.Tensor:
+        orig_shape = h.shape
+        hidden_size = orig_shape[-1]
+        h2 = h.reshape(-1, hidden_size)
+        if h2.stride(1) != 1:
+            h2 = h2.contiguous()
+        m2 = m.reshape(-1, hidden_size)
+        if m2.stride(1) != 1:
+            m2 = m2.contiguous()
+        n_rows = h2.shape[0]
+        down_dtype = w_down.dtype
+        fm_dtype = w_fm.dtype
+
+        gate_in = torch.empty((n_rows, 2 * hidden_size), device=h.device, dtype=down_dtype)
+        ir_h = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
+        ir_m = torch.empty((n_rows,), device=h.device, dtype=torch.float32)
+        block_h = min(1024, triton.next_power_of_2(hidden_size))
+        if n_rows > 0:
+            _dual_rmsnorm_cat_fwd_kernel[(n_rows,)](
+                h2,
+                m2,
+                gate_in,
+                ir_h,
+                ir_m,
+                h2.stride(0),
+                m2.stride(0),
+                gate_in.stride(0),
+                hidden_size=hidden_size,
+                eps=eps,
+                block_h=block_h,
+                num_warps=4,
+            )
+
+        gate_h_raw = torch.nn.functional.linear(gate_in, w_down, b_down)
+        del gate_in
+        gate_h = gate_h_raw.to(fm_dtype) if gate_h_raw.dtype != fm_dtype else gate_h_raw
+
+        fm = torch.nn.functional.linear(gate_h, w_fm, b_fm)
+        out = torch.empty((n_rows, hidden_size), device=h.device, dtype=torch.float32)
+        block_c = 1024
+        if n_rows > 0:
+            grid = (n_rows, triton.cdiv(hidden_size, block_c))
+            _message_gate_mix_fwd_kernel[grid](
+                h2,
+                m2,
+                fm[:, :hidden_size],
+                fm[:, hidden_size:],
+                out,
+                h2.stride(0),
+                m2.stride(0),
+                fm.stride(0),
+                fm.stride(0),
+                out.stride(0),
+                n_cols=hidden_size,
+                block_c=block_c,
+                num_warps=4,
+            )
+        del fm
+
+        ctx.save_for_backward(h2, m2, gate_h, ir_h, ir_m, w_down, w_fm, b_fm)
+        ctx.orig_shape = orig_shape
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        h2, m2, gate_h, ir_h, ir_m, w_down, w_fm, b_fm = ctx.saved_tensors
+        n_rows, hidden_size = h2.shape
+        fm_dtype = w_fm.dtype
+        do2 = grad_out.reshape(n_rows, hidden_size)
+        if do2.stride(1) != 1:
+            do2 = do2.contiguous()
+
+        fm = torch.nn.functional.linear(gate_h, w_fm, b_fm)
+        dh = torch.empty((n_rows, hidden_size), device=h2.device, dtype=h2.dtype)
+        dm = torch.empty((n_rows, hidden_size), device=m2.device, dtype=m2.dtype)
+        dfm = torch.empty((n_rows, 2 * hidden_size), device=h2.device, dtype=fm_dtype)
+        block_c = 1024
+        if n_rows > 0:
+            grid = (n_rows, triton.cdiv(hidden_size, block_c))
+            _message_gate_mix_bwd_kernel[grid](
+                do2,
+                h2,
+                m2,
+                fm[:, :hidden_size],
+                fm[:, hidden_size:],
+                dh,
+                dm,
+                dfm[:, :hidden_size],
+                dfm[:, hidden_size:],
+                do2.stride(0),
+                h2.stride(0),
+                m2.stride(0),
+                fm.stride(0),
+                fm.stride(0),
+                dh.stride(0),
+                dm.stride(0),
+                dfm.stride(0),
+                dfm.stride(0),
+                n_cols=hidden_size,
+                block_c=block_c,
+                num_warps=4,
+            )
+        del fm
+
+        d_gate_h = torch.mm(dfm, w_fm)
+        del dfm
+        d_gate_in = torch.mm(d_gate_h.to(w_down.dtype), w_down)
+        del d_gate_h
+
+        block_h = min(1024, triton.next_power_of_2(hidden_size))
+        if n_rows > 0:
+            _dual_rmsnorm_cat_bwd_kernel[(n_rows,)](
+                h2,
+                m2,
+                d_gate_in,
+                ir_h,
+                ir_m,
+                dh,
+                dm,
+                h2.stride(0),
+                m2.stride(0),
+                d_gate_in.stride(0),
+                dh.stride(0),
+                dm.stride(0),
+                hidden_size=hidden_size,
+                block_h=block_h,
+                accumulate=True,
+                num_warps=4,
+            )
+        return dh.view(ctx.orig_shape), dm.view(ctx.orig_shape), None, None, None, None, None
+
+
+def inkling2_fused_message_gate(
+    h: torch.Tensor,
+    m: torch.Tensor,
+    w_down: torch.Tensor,
+    b_down: torch.Tensor | None,
+    w_fm: torch.Tensor,
+    b_fm: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    return _FusedFrozenMessageGateFn.apply(h, m, w_down, b_down, w_fm, b_fm, float(eps))
 
 
 # ---------------------------------------------------------------------------

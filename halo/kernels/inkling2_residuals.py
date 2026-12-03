@@ -602,3 +602,191 @@ def inkling2_block_attention_residual(
 ) -> torch.Tensor:
     """Return ``[..., Q, H]`` fp32 weighted block-residual outputs without materializing stacked blocks."""
     return _BlockAttnResFn.apply(block_states, partial_block_states, queries, float(eps))
+
+
+class _BlockAttnResUnboundFn(torch.autograd.Function):
+    """Same fused Triton block attention residual, returning a tuple of ``Q`` contiguous ``[..., H]`` tensors
+    (``[Q, T, H]`` layout) so callers avoid ``.unbind(-2)`` strided views and downstream ``.contiguous()`` copies."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        block_states: torch.Tensor,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        eps: float,
+    ):
+        lead_shape = partial_block_states.shape[:-1]
+        hidden_size = partial_block_states.shape[-1]
+        k_blocks = block_states.shape[-2]
+        m_blocks = k_blocks + 1
+        n_queries = queries.shape[0]
+        n_tokens = partial_block_states.numel() // hidden_size
+
+        b_flat = block_states.reshape(n_tokens, k_blocks, hidden_size)
+        if b_flat.stride(-1) != 1:
+            b_flat = b_flat.contiguous()
+        p_flat = partial_block_states.reshape(n_tokens, hidden_size)
+        if p_flat.stride(-1) != 1:
+            p_flat = p_flat.contiguous()
+        q_f = queries.float().contiguous()
+
+        out = torch.empty((n_queries, n_tokens, hidden_size), device=b_flat.device, dtype=torch.float32)
+        inv_rms = torch.empty((n_tokens, m_blocks), device=b_flat.device, dtype=torch.float32)
+        weights = torch.empty((n_tokens, m_blocks, n_queries), device=b_flat.device, dtype=torch.float32)
+
+        q_pad = 1 if n_queries == 1 else triton.next_power_of_2(n_queries)
+        block_h = _BLOCK_H_1Q if n_queries == 1 else _BLOCK_H_MQ
+
+        if n_tokens > 0:
+            _block_attn_res_fwd_kernel[(n_tokens,)](
+                b_flat,
+                p_flat,
+                q_f,
+                out,
+                inv_rms,
+                weights,
+                b_flat.stride(0),
+                b_flat.stride(1),
+                b_flat.stride(2),
+                p_flat.stride(0),
+                p_flat.stride(1),
+                q_f.stride(0),
+                q_f.stride(1),
+                out.stride(1),
+                out.stride(0),
+                out.stride(2),
+                n_tokens=n_tokens,
+                k_blocks=k_blocks,
+                m_blocks=m_blocks,
+                n_queries=n_queries,
+                q_pad=q_pad,
+                hidden_size=hidden_size,
+                eps=eps,
+                inv_sqrt_h=hidden_size**-0.5,
+                block_h=block_h,
+                num_warps=4,
+            )
+
+        ctx.save_for_backward(b_flat, p_flat, q_f, inv_rms, weights)
+        ctx.lead_shape = lead_shape
+        ctx.b_dtype = block_states.dtype
+        ctx.p_dtype = partial_block_states.dtype
+        ctx.q_dtype = queries.dtype
+        return tuple(out[q].view(*lead_shape, hidden_size) for q in range(n_queries))
+
+    @staticmethod
+    def backward(ctx, *grad_outs):
+        b_flat, p_flat, q_f, inv_rms, weights = ctx.saved_tensors
+        lead_shape = ctx.lead_shape
+        n_tokens, k_blocks, hidden_size = b_flat.shape
+        m_blocks = k_blocks + 1
+        n_queries = q_f.shape[0]
+
+        if n_queries == 1:
+            g0 = grad_outs[0].reshape(n_tokens, hidden_size)
+            if g0.stride(-1) != 1:
+                g0 = g0.contiguous()
+            do_qth = g0.unsqueeze(0)
+        else:
+            do_qth = torch.stack(
+                [
+                    g.reshape(n_tokens, hidden_size) if g is not None else b_flat.new_zeros(n_tokens, hidden_size, dtype=torch.float32)
+                    for g in grad_outs
+                ],
+                dim=0,
+            ).contiguous()
+
+        dblocks = torch.empty((n_tokens, k_blocks, hidden_size), device=b_flat.device, dtype=ctx.b_dtype)
+        dpartial = torch.empty((n_tokens, hidden_size), device=p_flat.device, dtype=ctx.p_dtype)
+        ds = torch.empty((n_tokens, m_blocks, n_queries), device=b_flat.device, dtype=torch.float32)
+
+        q_pad = 1 if n_queries == 1 else triton.next_power_of_2(n_queries)
+        block_h = _BLOCK_H_1Q if n_queries == 1 else _BLOCK_H_MQ
+
+        if n_tokens > 0:
+            _block_attn_res_bwd_kernel[(n_tokens,)](
+                b_flat,
+                p_flat,
+                q_f,
+                do_qth,
+                inv_rms,
+                weights,
+                dblocks,
+                dpartial,
+                ds,
+                b_flat.stride(0),
+                b_flat.stride(1),
+                b_flat.stride(2),
+                p_flat.stride(0),
+                p_flat.stride(1),
+                q_f.stride(0),
+                q_f.stride(1),
+                do_qth.stride(1),
+                do_qth.stride(0),
+                do_qth.stride(2),
+                dblocks.stride(0),
+                dblocks.stride(1),
+                dblocks.stride(2),
+                dpartial.stride(0),
+                dpartial.stride(1),
+                n_tokens=n_tokens,
+                k_blocks=k_blocks,
+                m_blocks=m_blocks,
+                n_queries=n_queries,
+                q_pad=q_pad,
+                hidden_size=hidden_size,
+                inv_sqrt_h=hidden_size**-0.5,
+                block_h=block_h,
+                num_warps=4,
+            )
+
+        dq = None
+        if ctx.needs_input_grad[2]:
+            if n_tokens > 0:
+                n_chunks = min(_DQ_CHUNKS, n_tokens)
+                dq_block_h = _BLOCK_H_1Q if n_queries == 1 else _BLOCK_H_MQ
+                dq_partial = torch.empty((n_chunks, n_queries, hidden_size), device=b_flat.device, dtype=torch.float32)
+                grid_dq = (n_chunks, triton.cdiv(hidden_size, dq_block_h))
+                _block_attn_res_bwd_dq_kernel[grid_dq](
+                    b_flat,
+                    p_flat,
+                    inv_rms,
+                    ds,
+                    dq_partial,
+                    b_flat.stride(0),
+                    b_flat.stride(1),
+                    b_flat.stride(2),
+                    p_flat.stride(0),
+                    p_flat.stride(1),
+                    n_tokens=n_tokens,
+                    k_blocks=k_blocks,
+                    m_blocks=m_blocks,
+                    n_queries=n_queries,
+                    q_pad=q_pad,
+                    hidden_size=hidden_size,
+                    inv_sqrt_h=hidden_size**-0.5,
+                    n_chunks=n_chunks,
+                    block_h=dq_block_h,
+                    num_warps=4,
+                )
+                dq = dq_partial.sum(dim=0).to(ctx.q_dtype)
+            else:
+                dq = torch.zeros((n_queries, hidden_size), device=b_flat.device, dtype=ctx.q_dtype)
+
+        return (
+            dblocks.view(*lead_shape, k_blocks, hidden_size),
+            dpartial.view(*lead_shape, hidden_size),
+            dq,
+            None,
+        )
+
+
+def inkling2_block_attention_residual_unbind(
+    block_states: torch.Tensor,
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, ...]:
+    """Return a tuple of ``Q`` contiguous ``[..., H]`` fp32 weighted block-residual outputs."""
+    return _BlockAttnResUnboundFn.apply(block_states, partial_block_states, queries, float(eps))

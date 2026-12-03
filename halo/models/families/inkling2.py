@@ -24,6 +24,7 @@ from halo.kernels.inkling2_ops import (
     inkling2_add_cast,
     inkling2_dual_rmsnorm_cat,
     inkling2_dynamic_short_conv,
+    inkling2_fused_message_gate,
     inkling2_l2_clip,
     inkling2_message_gate_mix,
     inkling2_rmsnorm_cast,
@@ -31,7 +32,10 @@ from halo.kernels.inkling2_ops import (
     inkling2_sigmoid_gate_mul,
     inkling2_unweighted_rmsnorm,
 )
-from halo.kernels.inkling2_residuals import inkling2_block_attention_residual
+from halo.kernels.inkling2_residuals import (
+    inkling2_block_attention_residual,
+    inkling2_block_attention_residual_unbind,
+)
 from halo.kernels.inkling2_swiglu import inkling2_softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -89,9 +93,9 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     if block_states.is_cuda and env_flag("HALO_INKLING2_TRITON_RESIDUAL", default=True):
         hidden_size = partial_block_states.shape[-1]
         queries = self.query.view(-1, hidden_size)
-        return inkling2_block_attention_residual(
+        return inkling2_block_attention_residual_unbind(
             block_states, partial_block_states, queries, eps=self.norm.eps
-        ).unbind(-2)
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -108,43 +112,74 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype)).float()
 
 
-def _packed_frozen_fm(mod: nn.Module) -> torch.Tensor | None:
-    """Lazily pack frozen fp32 ``[forget_gate_proj.weight; message_gate_proj.weight]`` for one fused fp32 GEMM."""
+def _packed_frozen_fm(mod: nn.Module) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """Lazily pack frozen ``[forget_gate_proj; message_gate_proj]`` weights (and optional biases) for one fused GEMM."""
     fg = mod.forget_gate_proj
     mg = mod.message_gate_proj
     if (
         type(fg) is not nn.Linear
         or type(mg) is not nn.Linear
-        or fg.bias is not None
-        or mg.bias is not None
         or fg.weight.requires_grad
         or mg.weight.requires_grad
+        or (fg.bias is not None and fg.bias.requires_grad)
+        or (mg.bias is not None and mg.bias.requires_grad)
+        or (fg.bias is None) != (mg.bias is None)
         or hasattr(fg.weight, "_local_tensor")
         or hasattr(mg.weight, "_local_tensor")
-        or fg.weight.dtype != torch.float32
-        or mg.weight.dtype != torch.float32
+        or fg.weight.dtype != mg.weight.dtype
+        or fg.weight.dtype not in (torch.float32, torch.bfloat16, torch.float16)
         or not fg.weight.is_cuda
     ):
         return None
     fw, mw = fg.weight, mg.weight
-    key = (fw.data_ptr(), fw._version, mw.data_ptr(), mw._version)
+    fb, mb = fg.bias, mg.bias
+    key = (
+        fw.data_ptr(),
+        fw._version,
+        mw.data_ptr(),
+        mw._version,
+        None if fb is None else (fb.data_ptr(), fb._version),
+        None if mb is None else (mb.data_ptr(), mb._version),
+    )
     cached = getattr(mod, _PACKED_FM_ATTR, None)
     if cached is None or cached[0] != key:
-        packed = torch.cat([fw.detach(), mw.detach()], dim=0).contiguous()
-        setattr(mod, _PACKED_FM_ATTR, (key, packed))
-        return packed
+        packed_w = torch.cat([fw.detach(), mw.detach()], dim=0).contiguous()
+        packed_b = torch.cat([fb.detach(), mb.detach()], dim=0).contiguous() if fb is not None else None
+        setattr(mod, _PACKED_FM_ATTR, (key, (packed_w, packed_b)))
+        return packed_w, packed_b
     return cached[1]
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA fuses the dual unweighted RMSNorm +
-    concat + cast, the dual fp32 gate up-projection when frozen, and the final tanh gate mix into Triton kernels."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. On CUDA uses single-node fused
+    ``inkling2_fused_message_gate`` when frozen (saving ~107 MiB/1k tok per looped layer and eliminating
+    ``chunk``/``cat`` copies), or falls back to modular Triton kernels when adapted/trainable."""
     if hidden_states.is_cuda and env_flag("HALO_INKLING2_TRITON_OPS", default=True):
+        packed_fm = _packed_frozen_fm(self)
+        dp = self.down_proj
+        if (
+            packed_fm is not None
+            and type(dp) is nn.Linear
+            and not dp.weight.requires_grad
+            and (dp.bias is None or not dp.bias.requires_grad)
+            and not hasattr(dp.weight, "_local_tensor")
+            and dp.weight.is_cuda
+        ):
+            w_fm, b_fm = packed_fm
+            return inkling2_fused_message_gate(
+                hidden_states,
+                message,
+                dp.weight.detach(),
+                dp.bias.detach() if dp.bias is not None else None,
+                w_fm,
+                b_fm,
+                self.norm.eps,
+            )
         gate_in = inkling2_dual_rmsnorm_cat(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         gate_hidden_states = self.down_proj(gate_in).float()
-        w_fm = _packed_frozen_fm(self)
-        if w_fm is not None:
-            fm = F.linear(gate_hidden_states, w_fm)
+        if packed_fm is not None:
+            w_fm, b_fm = packed_fm
+            fm = F.linear(gate_hidden_states.to(w_fm.dtype), w_fm, b_fm).float()
             forget_raw, message_raw = fm.chunk(2, dim=-1)
         else:
             forget_raw = _gate_projection(self.forget_gate_proj, gate_hidden_states)
@@ -1411,10 +1446,10 @@ def _selective_gc_skip_set(model: nn.Module, n_tokens: int, seq_len: int, device
     if budget_gib <= 0.0:
         return set()
     scale = n_tokens / 1024.0
-    # Empirical per-pass activation footprint with fused frozen MoE + rel_logits compression:
-    # sliding passes (~0.210 GiB/1k tok) have 1 input norm vs 3 on full passes (~0.240 GiB/1k tok).
-    cost_sliding = 0.210 * scale
-    cost_full = 0.240 * scale
+    # Empirical per-pass activation footprint with fused frozen MoE + fused frozen MessageGate + rel_logits compression:
+    # sliding passes (~0.180 GiB/1k tok) vs full passes (~0.220 GiB/1k tok).
+    cost_sliding = 0.180 * scale
+    cost_full = 0.220 * scale
     cfg = model.config
     n_layers = int(cfg.num_hidden_layers)
     loop_start = int(getattr(cfg, "loop_layer_index_start", 0))
