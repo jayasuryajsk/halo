@@ -1433,7 +1433,7 @@ def _selective_gc_skip_set(model: nn.Module, n_tokens: int, seq_len: int, device
     Always returns an empty set for ``n_tokens > 8192`` so 16k/32k retain full checkpointing. Prioritizes
     skipping full-attention passes when ``seq_len > 1024`` (heaviest to recompute) and sliding-attention passes
     when ``seq_len <= 1024`` (lowest VRAM per pass), using per-layer-type empirical activation costs (sliding
-    vs full) with a 5.0 GiB safety margin below total device VRAM.
+    vs full) with a token-scaled safety margin below total device VRAM.
     """
     if n_tokens > 8192 or n_tokens <= 0 or not env_flag("HALO_INKLING2_SELECTIVE_GC", default=True):
         return set()
@@ -1442,14 +1442,15 @@ def _selective_gc_skip_set(model: nn.Module, n_tokens: int, seq_len: int, device
     if cap_gib > 0.0:
         total_gib = min(total_gib, cap_gib)
     alloc_gib = torch.cuda.memory_allocated(device) / 2**30
-    budget_gib = max(0.0, total_gib - alloc_gib - 5.0)
+    scale = n_tokens / 1024.0
+    margin_gib = 6.5 + 0.45 * scale
+    budget_gib = max(0.0, total_gib - alloc_gib - margin_gib)
     if budget_gib <= 0.0:
         return set()
-    scale = n_tokens / 1024.0
     # Empirical per-pass activation footprint with fused frozen MoE + fused frozen MessageGate + rel_logits compression:
-    # sliding passes (~0.180 GiB/1k tok) vs full passes (~0.220 GiB/1k tok).
-    cost_sliding = 0.180 * scale
-    cost_full = 0.220 * scale
+    # sliding passes (~0.215 GiB/1k tok) vs full passes (~0.235 GiB/1k tok).
+    cost_sliding = 0.215 * scale
+    cost_full = 0.235 * scale
     cfg = model.config
     n_layers = int(cfg.num_hidden_layers)
     loop_start = int(getattr(cfg, "loop_layer_index_start", 0))
