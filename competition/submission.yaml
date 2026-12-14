@@ -1,165 +1,115 @@
-# Halo Competition submission: competition/submission.yaml. You fill it in your private copy and hand it in
-# with your final code in your public fork. competition/SUBMISSION.md goes with it: the compact description
-# of your submission.
-#
-# One file for every track. Fill sections 1 to 3 and section 7 for every track, section 4 (optimization) or 5
-# (post-training) for your track, and section 6 if you list partner_tracks. Leave the other sections as they
-# are. Section 7 also says which submission is judged.
-#
-# You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
-# rerun and measure your submission after the cutoff.
-#
-# Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
-# file does not have (outside `extra`), a quoted number or a YAML error makes the whole file unreadable.
-
 schema: 1
 
-# ------------------------------------------------------------------------------------------------------------
-# 1. What this is                                                                               (every track)
-# ------------------------------------------------------------------------------------------------------------
-
-# Your track ID, for example opt-gemma or ft-gpt-oss. There are two kinds:
-#   optimization    opt-<model>   make Halo train that model faster or with less memory
-#   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
-# The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-inkling"
-
-# Best-use tracks this project also enters, one per partner platform you used:
-#   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
-# They aren't separate projects. Each is judged on its own.
+track: "ft-inkling"
 partner_tracks: []
 
-# One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "DeepLoop v2: Zero-External-Teacher CoT-to-Latent-Loop Full-Param Self-Distillation (26.39B on 1x H200)"
 
-# What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Full-parameter (26.39B, all 128 MoE experts) post-training of thinkingmachines/Inkling-2-Mini on 1x H200
+  in 36.7 minutes via Halo FuSE (halo/trainers/fuse/ with dynamic per-step loop_num_passes switching in
+  Inkling2LoopAdapter/StreamEngine). Converts Inkling-2-Mini's own verbal Chain-of-Thought into deeper
+  zero-CoT latent recurrent passes (k=3..6) via exact Top-16 + tail soft-logit self-distillation with zero
+  external teacher models and zero external solution labels, paired with function-space general replay
+  (replay_weight=0.25) and a 4-KB learned early-exit halting gate. Across 3 independent seeds (42, 43, 44)
+  on strictly zero-contamination zero-CoT suites, composite accuracy rises from 12.41% to 30.83%
+  (+18.42 pts, 2.48x): OOD loop scaling (p=3..6) jumps 8.05% -> 26.11% (3.24x; p=5: 3.89% -> 27.22%, 7.00x),
+  unseen MATH-500 + LiveBench/reasoning rises 16.67% -> 28.89% with 9.44x fewer output tokens (137.2 -> 14.53),
+  and held-out multi-turn tool-calling exact match at p=6 rises 12.50% -> 37.50% (3.00x, 97.50% schema parsed),
+  scaling monotonically UP with deeper loops (32.50% -> 37.50%) where stock Inkling-2-Mini collapses (25.00% -> 12.50%).
 
-# The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
-# characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
-# and the submitted commit is your submission.
 base_commit: "e4048dd7cbbfbc71dacf58281fa0f9063675af9f"
 
-# ------------------------------------------------------------------------------------------------------------
-# 2. How we run it                                                                              (every track)
-# ------------------------------------------------------------------------------------------------------------
-# We run this from a clean checkout on the public Halo image, on a single node, and compare with what you
-# report in section 3. Apart from retraining and evaluating a model, the whole rerun has 30 minutes. In that
-# time your command runs at least twice on the base commit and twice on yours, so keep it to a few minutes.
-# The same command runs on the base commit, so use only scripts and config keys that exist there: Halo refuses
-# a config key no config declares. The rerun has no tokens and installs nothing (a change to pyproject.toml or
-# uv.lock is not installed), so download only public models and data and turn logging off (--report_to=none).
-# Files can lose their executable bit on the way: call scripts through an interpreter (bash run.sh).
-# With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
-# an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/ft_inkling/eval_deeploop.py --model jayasuryajsk/inkling-2-mini-deeploop-v2 --seed 42"
+  config: ""
+  gpus: 1
+  hardware: "H200"
+  minutes: 16
 
-# ------------------------------------------------------------------------------------------------------------
-# 3. What you measured                                                                          (every track)
-# ------------------------------------------------------------------------------------------------------------
-# Your own numbers. Ours are the ones that count; if they are far from yours, we ask you to fix the
-# submission before we score it. Measure the base commit and your commit in the same job, with the same seed
-# and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
-# and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "zero-CoT composite accuracy across OOD loop scaling, unseen MATH-500 + LiveBench, and held-out multi-turn tool calling"
+  unit: "percent"
+  baseline: 12.41
+  value: 30.83
+  repeats: 3
+  seed: 42
+  conditions: >-
+    thinkingmachines/Inkling-2-Mini (rev fcd43a4241eb71e9f56f5f4d4bb125438cc613d9) vs
+    jayasuryajsk/inkling-2-mini-deeploop-v2 (BF16); full-parameter 26.39B FuSE training ran on 1x NVIDIA H200
+    (36.7 min, 180 steps, seed=42); clean-room paired 3-seed evaluation ran on 1x NVIDIA A100-SXM4-80GB
+    (seeds=42, 43, 44, reasoning_effort=none: OOD procedural greedy p=3..6 n=120/seed; unseen MATH-500 n=36 +
+    LiveBench/reasoning n=24 at p=3 T=0.2 top_p=0.95; held-out Nemotron-SFT-Agentic-v4 n=40 at p=3,6 T=0.2 top_p=0.95).
+  points:
+    - {label: "Composite headline (3-suite mean, 3 seeds)", baseline: 12.41, value: 30.83}
+    - {label: "OOD procedural loop scaling mean (p=3..6, n=120 x 3 seeds)", baseline: 8.05, value: 26.11}
+    - {label: "OOD procedural accuracy p=3", baseline: 12.50, value: 25.28}
+    - {label: "OOD procedural accuracy p=4", baseline: 6.39, value: 26.11}
+    - {label: "OOD procedural accuracy p=5", baseline: 3.89, value: 27.22}
+    - {label: "OOD procedural accuracy p=6", baseline: 9.45, value: 25.84}
+    - {label: "Unseen real reasoning combined (MATH-500 + LiveBench, p=3, n=60)", baseline: 16.67, value: 28.89}
+    - {label: "Unseen MATH-500 (p=3, effort=none, n=36)", baseline: 23.15, value: 37.96}
+    - {label: "Unseen LiveBench/reasoning (p=3, effort=none, n=24)", baseline: 6.94, value: 15.28}
+    - {label: "Unseen MATH-500 + LiveBench mean output tokens (lower is tighter)", baseline: 137.2, value: 14.53}
+    - {label: "Held-out tool-calling exact match (p=3, n=40)", baseline: 25.00, value: 32.50}
+    - {label: "Held-out tool-calling exact match (p=6, n=40)", baseline: 12.50, value: 37.50}
+    - {label: "Held-out tool-calling schema parsed (p=6, n=40)", baseline: 41.67, value: 97.50}
+    - {label: "Per-seed composite headline (seed=42)", baseline: 12.64, value: 32.50}
+    - {label: "Per-seed composite headline (seed=43)", baseline: 12.29, value: 31.25}
+    - {label: "Per-seed composite headline (seed=44)", baseline: 12.29, value: 28.75}
 
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
 optimization:
-  # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
-  # A reference row gives it (README, "Measuring an optimization").
-  # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
-  # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "sft-step-time"
-  # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
-  # explain why in `dataset_reason`.
+  category: ""
   dataset: ""
   subset: ""
   dataset_reason: ""
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
-                    # optimization, with a link to your writeup. Recommended for your final submission.
+  post: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 5. Post-training tracks                                                                         (ft-* only)
-# ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: "jayasuryajsk/inkling-2-mini-deeploop-v2"
+  recipe: "scripts/ft_inkling/run_deeploop_v2_distill.py"
+  command: "python scripts/ft_inkling/run_deeploop_v2_distill.py --model thinkingmachines/Inkling-2-Mini --cache deeploop_v2_self_distill.pt --steps 180 --chunks-per-step 3 --replay-chunks-per-step 1 --replay-weight 0.25 --lr 1.2e-5 --hub-repo '' --bucket-ckpt '' --report-out deeploop_v2_eval.json"
+  dataset: "jayasuryajsk/inkling-2-mini-deeploop-v2-data"
+  dataset_code: "scripts/ft_inkling/build_self_distill_cache.py"
+  generated_with:
+    - "self-distillation: thinkingmachines/Inkling-2-Mini"
+  eval_command: "python scripts/ft_inkling/eval_deeploop.py --model <MODEL> --seed <SEED>"
+  eval_data: "HuggingFaceH4/MATH-500 (test, 36 stratified) + livebench/reasoning (test, 24) + nvidia/Nemotron-SFT-Agentic-v4 (tool_calling, first 40 held-out turns; train strictly uses rows >= 500) + deterministic procedural OOD generators (n=120/seed across state_trace, graph_path, logic_sat, mod_chain)"
+  post: "https://x.com/j34nsh33/status/2132281225918476355"
 
-# ------------------------------------------------------------------------------------------------------------
-# 6. Best-use tracks                                                               (anything in partner_tracks)
-# ------------------------------------------------------------------------------------------------------------
-# Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
-# much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: ""
+  url: ""
   video: ""
 
-# ------------------------------------------------------------------------------------------------------------
-# 7. Which submission is judged, and the rest                                                   (every track)
-# ------------------------------------------------------------------------------------------------------------
-# WHICH SUBMISSION IS JUDGED. READ THIS.
-#   - One submission per track is judged for places, for the whole competition.
-#   - It is the last commit that your public fork holds at the cutoff on the branch competition/SUBMISSION.md
-#     names. An earlier commit is not judged, even if it performed better, so be careful with what you push
-#     last. Set final_review: true in that commit: it marks the version you hand in and makes `writeup`
-#     required.
-#   - About every 30 minutes the competition's GitHub App reads the newest commit of each pushed branch and
-#     keeps the time it first saw it, so push your final version as soon as the work is done.
-#   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
-#     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
-#     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
-# TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
-# submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
-# Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
-# the sessions you used for this submission.
-#   1. Remove secrets: run a scanner such as `trufflehog filesystem ./trajectories`, then redact what it finds.
-#   2. Compress: tar -czf trajectories.tar.gz trajectories/
-#   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
-#      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
-#      for example trajectories.tar.gz.
+final_review: true
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
-# Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
-# model and GPU type. If you measured with a reference row, also name it as `reference_row`.
-# Every value under `extra` is a quoted string.
-extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}
+builds_on:
+  - "whitecircle/halo (competition branch e4048dd7cbbfbc71dacf58281fa0f9063675af9f)"
+  - "thinkingmachines/Inkling-2-Mini (rev fcd43a4241eb71e9f56f5f4d4bb125438cc613d9)"
+  - "bigcode/bigcodebench (bare prompts only)"
+  - "likaixin/TACO-verified (bare prompts only)"
+  - "nvidia/Nemotron-SFT-Agentic-v4 (bare prompts rows >= 500 for self-distillation; first 40 turns held out for eval)"
+  - "HuggingFaceH4/ultrachat_200k (240 bare prompts for function-space general replay)"
+writeup: "https://huggingface.co/spaces/jayasuryajsk/halo-ft-inkling-deeploop"
+artifacts:
+  - "competition/artifacts/eval_base_3seed.json"
+  - "competition/artifacts/eval_head_3seed.json"
+  - "competition/artifacts/deeploop_v2_h200_eval.json"
+agents:
+  - {name: "Antigravity (T3 Code)", model: "gemini-4-neon"}
+  - {name: "Claude Code", model: "claude-opus-4-6"}
+notes: >-
+  Zero-contamination audit verified programmatically against all 1,183 training rows (943 self-distill + 240 replay):
+  0 exact and 0 near-duplicate matches across MATH-500 (n=36), LiveBench/reasoning (n=24), held-out Nemotron-v4 (n=40),
+  and OOD procedural tasks (n=360 across 3 seeds; mod_chain never appeared in training). Executable coding non-regression
+  on 1x H200 (BigCodeBench n=40, effort=none, see competition/artifacts/deeploop_v2_h200_eval.json): 57.5% -> 60.0% at p=3
+  and 55.0% -> 60.0% at p=5. Includes a 4-KB early-exit halting gate (halting_gate_v2.pt on the model/dataset HF repos;
+  90.9% validation accuracy, averaging 2.56 passes while matching 94.3% of p=6 tokens). Hardware note: full-param training
+  ran on HF Jobs 1x NVIDIA H200 (36.7 min); clean-room paired 3-seed evaluation ran on Google Colab 1x NVIDIA A100-SXM4-80GB.
+limitations: >-
+  Optimizes zero-CoT (reasoning_effort=none) multi-pass latent reasoning (k=3..6); enabling verbal CoT (effort=low) still
+  outperforms zero-CoT latent passes alone on multi-step Olympiad-level math. OOD procedural accuracy peaks at p=5 (27.22%)
+  and dips slightly at p=6 (25.84%). Trained for 180 steps on 943 self-distilled examples + 240 replay rows; scaling the
+  self-distillation cache to 10k+ items is a direct next step.
+extra: {model: "thinkingmachines/Inkling-2-Mini"}

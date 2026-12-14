@@ -86,6 +86,9 @@ class Session:
         started = time.time()
         budget = train.budget_minutes * 60 if train.budget_minutes else None
         last_record: dict[str, Any] = {}
+        loop_choices_env = os.environ.get("FUSE_LOOP_PASSES_CHOICES", "").strip()
+        loop_choices = [int(x) for x in loop_choices_env.split(",") if x.strip()] if loop_choices_env else []
+        orig_loop_passes = getattr(self.engine.adapter, "loop_passes", None)
         if self.eval_chunks and self.step == 0:
             self._evaluate()
         try:
@@ -93,6 +96,10 @@ class Session:
                 if budget is not None and time.time() - started > budget:
                     self.log("budget_reached", step=self.step, minutes=round((time.time() - started) / 60, 1))
                     break
+                cur_loop_passes: int | None = None
+                if loop_choices:
+                    cur_loop_passes = loop_choices[self.step % len(loop_choices)]
+                    self.engine.set_loop_passes(cur_loop_passes)
                 self.engine.set_lr(schedule(self.step))
                 real, slots = self.batcher.real_tokens, self.batcher.slot_tokens
                 if train.mode == "sft":
@@ -113,6 +120,8 @@ class Session:
                         clip_eps_high=train.clip_eps_high,
                         kl_beta=train.kl_beta,
                     )
+                if cur_loop_passes is not None:
+                    record["loop_passes"] = cur_loop_passes
                 record["pad_frac"] = round(
                     1 - (self.batcher.real_tokens - real) / max(1, self.batcher.slot_tokens - slots), 4)
                 self.step += 1
@@ -131,6 +140,9 @@ class Session:
             self.log("interrupted", step=self.step)
             self.save()
             raise
+        finally:
+            if loop_choices and orig_loop_passes is not None:
+                self.engine.set_loop_passes(orig_loop_passes)
         if self.eval_chunks and (not train.eval_every or self.step % train.eval_every):
             self._evaluate()
         self.save()

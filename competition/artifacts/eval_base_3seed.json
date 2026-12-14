@@ -1,0 +1,312 @@
+{
+  "summary": {
+    "model": "thinkingmachines/Inkling-2-Mini",
+    "revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "temperature": 0.2,
+    "headline_score_pct": 12.41,
+    "ood_p3_6_mean_pct": 8.05,
+    "ood_p3_pct": 12.5,
+    "ood_p4_pct": 6.39,
+    "ood_p5_pct": 3.89,
+    "ood_p6_pct": 9.45,
+    "real_reasoning_p3_pct": 16.67,
+    "math500_p3_pct": 23.15,
+    "livebench_p3_pct": 6.94,
+    "real_mean_toks": 137.2,
+    "tool_exact_p3_pct": 25.0,
+    "tool_exact_p6_pct": 12.5
+  },
+  "per_seed": [
+    {
+      "seed": 42,
+      "headline_score_pct": 12.64,
+      "ood_p3_6_mean_pct": 9.58,
+      "real_reasoning_p3_pct": 18.33,
+      "math500_p3_pct": 25.0,
+      "livebench_p3_pct": 8.33,
+      "real_mean_toks": 138.8,
+      "tool_exact_p3_pct": 27.5,
+      "tool_exact_p6_pct": 10.0,
+      "ood_by_passes": {
+        "p3": {
+          "passes": 3,
+          "n": 120,
+          "acc": 0.15,
+          "task_acc": {
+            "graph_path": 0.0667,
+            "logic_sat": 0.2333,
+            "mod_chain": 0.0,
+            "state_trace": 0.3
+          },
+          "mean_toks": 6.8,
+          "sec_per_q": 0.149
+        },
+        "p4": {
+          "passes": 4,
+          "n": 120,
+          "acc": 0.0583,
+          "task_acc": {
+            "graph_path": 0.1667,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0,
+            "state_trace": 0.0667
+          },
+          "mean_toks": 31.8,
+          "sec_per_q": 0.629
+        },
+        "p5": {
+          "passes": 5,
+          "n": 120,
+          "acc": 0.0833,
+          "task_acc": {
+            "graph_path": 0.1,
+            "logic_sat": 0.0,
+            "mod_chain": 0.1,
+            "state_trace": 0.1333
+          },
+          "mean_toks": 26.4,
+          "sec_per_q": 0.767
+        },
+        "p6": {
+          "passes": 6,
+          "n": 120,
+          "acc": 0.0917,
+          "task_acc": {
+            "graph_path": 0.0333,
+            "logic_sat": 0.0667,
+            "mod_chain": 0.0333,
+            "state_trace": 0.2333
+          },
+          "mean_toks": 8.4,
+          "sec_per_q": 0.391
+        }
+      },
+      "real_p3": {
+        "passes": 3,
+        "n": 60,
+        "math500_acc": 0.25,
+        "livebench_acc": 0.0833,
+        "overall_acc": 0.1833,
+        "mean_toks": 138.8,
+        "sec_per_q": 3.543
+      },
+      "tool_p3": {
+        "passes": 3,
+        "n": 40,
+        "parsed": 0.65,
+        "name_acc": 0.6,
+        "keys_acc": 0.475,
+        "exact_acc": 0.275,
+        "mean_toks": 126.9,
+        "sec_per_turn": 8.546
+      },
+      "tool_p6": {
+        "passes": 6,
+        "n": 40,
+        "parsed": 0.4,
+        "name_acc": 0.325,
+        "keys_acc": 0.15,
+        "exact_acc": 0.1,
+        "mean_toks": 136.2,
+        "sec_per_turn": 15.89
+      },
+      "elapsed_s": 1422.5
+    },
+    {
+      "seed": 43,
+      "headline_score_pct": 12.29,
+      "ood_p3_6_mean_pct": 7.71,
+      "real_reasoning_p3_pct": 16.67,
+      "math500_p3_pct": 25.0,
+      "livebench_p3_pct": 4.17,
+      "real_mean_toks": 135.3,
+      "tool_exact_p3_pct": 25.0,
+      "tool_exact_p6_pct": 12.5,
+      "ood_by_passes": {
+        "p3": {
+          "passes": 3,
+          "n": 120,
+          "acc": 0.1167,
+          "task_acc": {
+            "graph_path": 0.1667,
+            "logic_sat": 0.0667,
+            "mod_chain": 0.0333,
+            "state_trace": 0.2
+          },
+          "mean_toks": 6.8,
+          "sec_per_q": 0.144
+        },
+        "p4": {
+          "passes": 4,
+          "n": 120,
+          "acc": 0.0667,
+          "task_acc": {
+            "graph_path": 0.1333,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0,
+            "state_trace": 0.1333
+          },
+          "mean_toks": 32.0,
+          "sec_per_q": 0.631
+        },
+        "p5": {
+          "passes": 5,
+          "n": 120,
+          "acc": 0.025,
+          "task_acc": {
+            "graph_path": 0.0,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0,
+            "state_trace": 0.1
+          },
+          "mean_toks": 26.4,
+          "sec_per_q": 0.77
+        },
+        "p6": {
+          "passes": 6,
+          "n": 120,
+          "acc": 0.1,
+          "task_acc": {
+            "graph_path": 0.1,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0667,
+            "state_trace": 0.2333
+          },
+          "mean_toks": 8.4,
+          "sec_per_q": 0.395
+        }
+      },
+      "real_p3": {
+        "passes": 3,
+        "n": 60,
+        "math500_acc": 0.25,
+        "livebench_acc": 0.0417,
+        "overall_acc": 0.1667,
+        "mean_toks": 135.3,
+        "sec_per_q": 3.554
+      },
+      "tool_p3": {
+        "passes": 3,
+        "n": 40,
+        "parsed": 0.575,
+        "name_acc": 0.525,
+        "keys_acc": 0.425,
+        "exact_acc": 0.25,
+        "mean_toks": 134.7,
+        "sec_per_turn": 8.597
+      },
+      "tool_p6": {
+        "passes": 6,
+        "n": 40,
+        "parsed": 0.425,
+        "name_acc": 0.35,
+        "keys_acc": 0.2,
+        "exact_acc": 0.125,
+        "mean_toks": 137.2,
+        "sec_per_turn": 15.915
+      },
+      "elapsed_s": 1426.8
+    },
+    {
+      "seed": 44,
+      "headline_score_pct": 12.29,
+      "ood_p3_6_mean_pct": 6.87,
+      "real_reasoning_p3_pct": 15.0,
+      "math500_p3_pct": 19.44,
+      "livebench_p3_pct": 8.33,
+      "real_mean_toks": 137.5,
+      "tool_exact_p3_pct": 22.5,
+      "tool_exact_p6_pct": 15.0,
+      "ood_by_passes": {
+        "p3": {
+          "passes": 3,
+          "n": 120,
+          "acc": 0.1083,
+          "task_acc": {
+            "graph_path": 0.0,
+            "logic_sat": 0.1667,
+            "mod_chain": 0.0333,
+            "state_trace": 0.2333
+          },
+          "mean_toks": 6.8,
+          "sec_per_q": 0.142
+        },
+        "p4": {
+          "passes": 4,
+          "n": 120,
+          "acc": 0.0667,
+          "task_acc": {
+            "graph_path": 0.1667,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0,
+            "state_trace": 0.1
+          },
+          "mean_toks": 32.0,
+          "sec_per_q": 0.623
+        },
+        "p5": {
+          "passes": 5,
+          "n": 120,
+          "acc": 0.0083,
+          "task_acc": {
+            "graph_path": 0.0,
+            "logic_sat": 0.0,
+            "mod_chain": 0.0,
+            "state_trace": 0.0333
+          },
+          "mean_toks": 26.7,
+          "sec_per_q": 0.767
+        },
+        "p6": {
+          "passes": 6,
+          "n": 120,
+          "acc": 0.0917,
+          "task_acc": {
+            "graph_path": 0.0,
+            "logic_sat": 0.0,
+            "mod_chain": 0.1333,
+            "state_trace": 0.2333
+          },
+          "mean_toks": 8.5,
+          "sec_per_q": 0.377
+        }
+      },
+      "real_p3": {
+        "passes": 3,
+        "n": 60,
+        "math500_acc": 0.1944,
+        "livebench_acc": 0.0833,
+        "overall_acc": 0.15,
+        "mean_toks": 137.5,
+        "sec_per_q": 3.552
+      },
+      "tool_p3": {
+        "passes": 3,
+        "n": 40,
+        "parsed": 0.625,
+        "name_acc": 0.525,
+        "keys_acc": 0.425,
+        "exact_acc": 0.225,
+        "mean_toks": 132.5,
+        "sec_per_turn": 8.561
+      },
+      "tool_p6": {
+        "passes": 6,
+        "n": 40,
+        "parsed": 0.425,
+        "name_acc": 0.3,
+        "keys_acc": 0.175,
+        "exact_acc": 0.15,
+        "mean_toks": 135.5,
+        "sec_per_turn": 15.94
+      },
+      "elapsed_s": 1422.4
+    }
+  ]
+}

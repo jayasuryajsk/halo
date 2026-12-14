@@ -71,6 +71,18 @@ class Inkling2LoopAdapter(HFDecoderAdapter):
     def execution_schedule(self) -> list[ScheduleStep]:
         return list(self._schedule)
 
+    def set_loop_passes(self, num_passes: int) -> None:
+        """Dynamically change loop pass count (e.g. k in {3, 4, 5, 6}) for DeepLoop training."""
+        k = int(num_passes)
+        if k < 1:
+            raise ValueError(f"num_passes must be >= 1, got {k}")
+        if k == self.loop_passes:
+            return
+        self.loop_passes = k
+        if hasattr(self.config, "loop_num_passes"):
+            self.config.loop_num_passes = k
+        self._schedule = self._build_schedule()
+
     def logit_softcap(self) -> float | None:
         cap = getattr(self.config, "final_logit_softcapping", None)
         return float(cap) if cap else None

@@ -1145,6 +1145,20 @@ class StreamEngine:
         self.lr = lr
         self.optimizer.lr = lr
 
+    def set_loop_passes(self, num_passes: int) -> None:
+        """Dynamically switch loop pass count on looped adapters (e.g. Inkling-2-Mini)."""
+        setter = getattr(self.adapter, "set_loop_passes", None)
+        if setter is None:
+            return
+        setter(int(num_passes))
+        self.schedule = self.adapter.execution_schedule()
+        self.visit_count = {}
+        self.first_step = {}
+        for step_idx, spec in enumerate(self.schedule):
+            self.visit_count[spec.layer] = self.visit_count.get(spec.layer, 0) + 1
+            self.first_step.setdefault(spec.layer, step_idx)
+        self._deferred_grads.clear()
+
     def memory_report(self) -> dict[str, Any]:
         report: dict[str, Any] = {
             "host_peak_rss_gib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 2),

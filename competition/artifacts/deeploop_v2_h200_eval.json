@@ -1,0 +1,2370 @@
+{
+  "config": {
+    "model": "thinkingmachines/Inkling-2-Mini",
+    "cache": "/outputs/datasets/deeploop_v2_self_distill.pt",
+    "steps": 180,
+    "chunks_per_step": 3,
+    "replay_chunks_per_step": 1,
+    "replay_weight": 0.25,
+    "chunk_tokens": 8192,
+    "lr": 1.2e-05,
+    "local_out": "/tmp/deeploop_v2",
+    "bucket_ckpt": "/outputs/checkpoints/deeploop_v2_final",
+    "hub_repo": "jayasuryajsk/inkling-2-mini-deeploop-v2",
+    "report_out": "/outputs/reports/deeploop_v2_eval.json"
+  },
+  "train_s": 2201.5,
+  "uploaded_hf": true,
+  "train_log": [
+    {
+      "step": 1,
+      "k": 4,
+      "kl_loss": 0.9907,
+      "replay_kl_loss": 0.5154,
+      "seconds": 40.61,
+      "gnorm": 3.192
+    },
+    {
+      "step": 2,
+      "k": 3,
+      "kl_loss": 0.5591,
+      "replay_kl_loss": 0.0035,
+      "seconds": 9.03,
+      "gnorm": 0.888
+    },
+    {
+      "step": 3,
+      "k": 4,
+      "kl_loss": 0.6772,
+      "replay_kl_loss": 0.4512,
+      "seconds": 11.08,
+      "gnorm": 1.73
+    },
+    {
+      "step": 4,
+      "k": 3,
+      "kl_loss": 0.418,
+      "replay_kl_loss": 0.0086,
+      "seconds": 8.68,
+      "gnorm": 1.742
+    },
+    {
+      "step": 5,
+      "k": 4,
+      "kl_loss": 0.3719,
+      "replay_kl_loss": 0.4481,
+      "seconds": 10.95,
+      "gnorm": 1.019
+    },
+    {
+      "step": 6,
+      "k": 3,
+      "kl_loss": 0.1098,
+      "replay_kl_loss": 0.0275,
+      "seconds": 8.67,
+      "gnorm": 0.42
+    },
+    {
+      "step": 7,
+      "k": 4,
+      "kl_loss": 0.1314,
+      "replay_kl_loss": 0.3393,
+      "seconds": 10.93,
+      "gnorm": 0.546
+    },
+    {
+      "step": 8,
+      "k": 3,
+      "kl_loss": 0.0854,
+      "replay_kl_loss": 0.0264,
+      "seconds": 8.7,
+      "gnorm": 0.819
+    },
+    {
+      "step": 9,
+      "k": 4,
+      "kl_loss": 0.1499,
+      "replay_kl_loss": 0.2231,
+      "seconds": 10.89,
+      "gnorm": 0.359
+    },
+    {
+      "step": 10,
+      "k": 3,
+      "kl_loss": 0.0665,
+      "replay_kl_loss": 0.0674,
+      "seconds": 8.64,
+      "gnorm": 0.316
+    },
+    {
+      "step": 11,
+      "k": 4,
+      "kl_loss": 0.0877,
+      "replay_kl_loss": 0.3037,
+      "seconds": 10.96,
+      "gnorm": 0.418
+    },
+    {
+      "step": 12,
+      "k": 3,
+      "kl_loss": 0.0634,
+      "replay_kl_loss": 0.0519,
+      "seconds": 8.68,
+      "gnorm": 0.287
+    },
+    {
+      "step": 13,
+      "k": 4,
+      "kl_loss": 0.0753,
+      "replay_kl_loss": 0.1726,
+      "seconds": 10.96,
+      "gnorm": 0.211
+    },
+    {
+      "step": 14,
+      "k": 3,
+      "kl_loss": 0.0504,
+      "replay_kl_loss": 0.0414,
+      "seconds": 8.66,
+      "gnorm": 0.523
+    },
+    {
+      "step": 15,
+      "k": 4,
+      "kl_loss": 0.0847,
+      "replay_kl_loss": 0.1481,
+      "seconds": 10.93,
+      "gnorm": 0.304
+    },
+    {
+      "step": 16,
+      "k": 3,
+      "kl_loss": 0.0625,
+      "replay_kl_loss": 0.0448,
+      "seconds": 8.69,
+      "gnorm": 0.147
+    },
+    {
+      "step": 17,
+      "k": 4,
+      "kl_loss": 0.077,
+      "replay_kl_loss": 0.1173,
+      "seconds": 10.93,
+      "gnorm": 0.179
+    },
+    {
+      "step": 18,
+      "k": 3,
+      "kl_loss": 0.0764,
+      "replay_kl_loss": 0.0424,
+      "seconds": 8.68,
+      "gnorm": 0.235
+    },
+    {
+      "step": 19,
+      "k": 4,
+      "kl_loss": 0.0677,
+      "replay_kl_loss": 0.1095,
+      "seconds": 10.9,
+      "gnorm": 0.289
+    },
+    {
+      "step": 20,
+      "k": 3,
+      "kl_loss": 0.0532,
+      "replay_kl_loss": 0.0422,
+      "seconds": 8.66,
+      "gnorm": 0.233
+    },
+    {
+      "step": 21,
+      "k": 4,
+      "kl_loss": 0.0892,
+      "replay_kl_loss": 0.0991,
+      "seconds": 11.0,
+      "gnorm": 0.385
+    },
+    {
+      "step": 22,
+      "k": 3,
+      "kl_loss": 0.0571,
+      "replay_kl_loss": 0.0538,
+      "seconds": 8.64,
+      "gnorm": 0.126
+    },
+    {
+      "step": 23,
+      "k": 4,
+      "kl_loss": 0.085,
+      "replay_kl_loss": 0.077,
+      "seconds": 10.89,
+      "gnorm": 0.226
+    },
+    {
+      "step": 24,
+      "k": 3,
+      "kl_loss": 0.0631,
+      "replay_kl_loss": 0.0339,
+      "seconds": 8.65,
+      "gnorm": 0.601
+    },
+    {
+      "step": 25,
+      "k": 4,
+      "kl_loss": 0.0785,
+      "replay_kl_loss": 0.0837,
+      "seconds": 10.94,
+      "gnorm": 0.208
+    },
+    {
+      "step": 26,
+      "k": 3,
+      "kl_loss": 0.0625,
+      "replay_kl_loss": 0.0524,
+      "seconds": 8.65,
+      "gnorm": 0.146
+    },
+    {
+      "step": 27,
+      "k": 4,
+      "kl_loss": 0.0497,
+      "replay_kl_loss": 0.0751,
+      "seconds": 10.97,
+      "gnorm": 0.192
+    },
+    {
+      "step": 28,
+      "k": 3,
+      "kl_loss": 0.0502,
+      "replay_kl_loss": 0.0387,
+      "seconds": 8.69,
+      "gnorm": 0.189
+    },
+    {
+      "step": 29,
+      "k": 4,
+      "kl_loss": 0.0507,
+      "replay_kl_loss": 0.0686,
+      "seconds": 10.98,
+      "gnorm": 0.143
+    },
+    {
+      "step": 30,
+      "k": 3,
+      "kl_loss": 0.0508,
+      "replay_kl_loss": 0.0437,
+      "seconds": 8.66,
+      "gnorm": 0.234
+    },
+    {
+      "step": 31,
+      "k": 4,
+      "kl_loss": 0.0341,
+      "replay_kl_loss": 0.0711,
+      "seconds": 11.0,
+      "gnorm": 0.114
+    },
+    {
+      "step": 32,
+      "k": 3,
+      "kl_loss": 0.0311,
+      "replay_kl_loss": 0.0384,
+      "seconds": 8.66,
+      "gnorm": 0.093
+    },
+    {
+      "step": 33,
+      "k": 4,
+      "kl_loss": 0.0359,
+      "replay_kl_loss": 0.0714,
+      "seconds": 10.93,
+      "gnorm": 0.127
+    },
+    {
+      "step": 34,
+      "k": 3,
+      "kl_loss": 0.054,
+      "replay_kl_loss": 0.0441,
+      "seconds": 8.67,
+      "gnorm": 0.17
+    },
+    {
+      "step": 35,
+      "k": 4,
+      "kl_loss": 0.0417,
+      "replay_kl_loss": 0.0677,
+      "seconds": 10.93,
+      "gnorm": 0.147
+    },
+    {
+      "step": 36,
+      "k": 3,
+      "kl_loss": 0.0462,
+      "replay_kl_loss": 0.0507,
+      "seconds": 8.65,
+      "gnorm": 0.122
+    },
+    {
+      "step": 37,
+      "k": 4,
+      "kl_loss": 0.0413,
+      "replay_kl_loss": 0.0776,
+      "seconds": 10.94,
+      "gnorm": 0.145
+    },
+    {
+      "step": 38,
+      "k": 3,
+      "kl_loss": 0.0411,
+      "replay_kl_loss": 0.0397,
+      "seconds": 8.69,
+      "gnorm": 0.163
+    },
+    {
+      "step": 39,
+      "k": 4,
+      "kl_loss": 0.0569,
+      "replay_kl_loss": 0.0759,
+      "seconds": 10.92,
+      "gnorm": 0.134
+    },
+    {
+      "step": 40,
+      "k": 3,
+      "kl_loss": 0.0452,
+      "replay_kl_loss": 0.0498,
+      "seconds": 8.68,
+      "gnorm": 0.138
+    },
+    {
+      "step": 41,
+      "k": 4,
+      "kl_loss": 0.051,
+      "replay_kl_loss": 0.0613,
+      "seconds": 10.97,
+      "gnorm": 0.473
+    },
+    {
+      "step": 42,
+      "k": 3,
+      "kl_loss": 0.0548,
+      "replay_kl_loss": 0.0312,
+      "seconds": 8.64,
+      "gnorm": 0.11
+    },
+    {
+      "step": 43,
+      "k": 4,
+      "kl_loss": 0.0365,
+      "replay_kl_loss": 0.0607,
+      "seconds": 10.93,
+      "gnorm": 0.119
+    },
+    {
+      "step": 44,
+      "k": 3,
+      "kl_loss": 0.0457,
+      "replay_kl_loss": 0.0556,
+      "seconds": 8.64,
+      "gnorm": 0.131
+    },
+    {
+      "step": 45,
+      "k": 4,
+      "kl_loss": 0.039,
+      "replay_kl_loss": 0.0797,
+      "seconds": 10.98,
+      "gnorm": 0.126
+    },
+    {
+      "step": 46,
+      "k": 5,
+      "kl_loss": 0.0582,
+      "replay_kl_loss": 0.1503,
+      "seconds": 32.7,
+      "gnorm": 0.184
+    },
+    {
+      "step": 47,
+      "k": 4,
+      "kl_loss": 0.0522,
+      "replay_kl_loss": 0.0697,
+      "seconds": 10.96,
+      "gnorm": 0.215
+    },
+    {
+      "step": 48,
+      "k": 3,
+      "kl_loss": 0.0558,
+      "replay_kl_loss": 0.0469,
+      "seconds": 8.67,
+      "gnorm": 0.176
+    },
+    {
+      "step": 49,
+      "k": 5,
+      "kl_loss": 0.0688,
+      "replay_kl_loss": 0.1041,
+      "seconds": 13.19,
+      "gnorm": 0.612
+    },
+    {
+      "step": 50,
+      "k": 4,
+      "kl_loss": 0.0419,
+      "replay_kl_loss": 0.0497,
+      "seconds": 10.94,
+      "gnorm": 0.244
+    },
+    {
+      "step": 51,
+      "k": 5,
+      "kl_loss": 0.0607,
+      "replay_kl_loss": 0.0766,
+      "seconds": 13.17,
+      "gnorm": 0.153
+    },
+    {
+      "step": 52,
+      "k": 4,
+      "kl_loss": 0.0616,
+      "replay_kl_loss": 0.0506,
+      "seconds": 10.93,
+      "gnorm": 0.126
+    },
+    {
+      "step": 53,
+      "k": 3,
+      "kl_loss": 0.044,
+      "replay_kl_loss": 0.0431,
+      "seconds": 8.67,
+      "gnorm": 0.11
+    },
+    {
+      "step": 54,
+      "k": 5,
+      "kl_loss": 0.042,
+      "replay_kl_loss": 0.0822,
+      "seconds": 13.15,
+      "gnorm": 0.135
+    },
+    {
+      "step": 55,
+      "k": 4,
+      "kl_loss": 0.0347,
+      "replay_kl_loss": 0.0454,
+      "seconds": 10.95,
+      "gnorm": 0.082
+    },
+    {
+      "step": 56,
+      "k": 5,
+      "kl_loss": 0.0393,
+      "replay_kl_loss": 0.0797,
+      "seconds": 13.25,
+      "gnorm": 0.143
+    },
+    {
+      "step": 57,
+      "k": 4,
+      "kl_loss": 0.028,
+      "replay_kl_loss": 0.046,
+      "seconds": 10.92,
+      "gnorm": 0.12
+    },
+    {
+      "step": 58,
+      "k": 3,
+      "kl_loss": 0.0317,
+      "replay_kl_loss": 0.0388,
+      "seconds": 8.65,
+      "gnorm": 0.081
+    },
+    {
+      "step": 59,
+      "k": 5,
+      "kl_loss": 0.0418,
+      "replay_kl_loss": 0.0595,
+      "seconds": 13.24,
+      "gnorm": 0.201
+    },
+    {
+      "step": 60,
+      "k": 4,
+      "kl_loss": 0.0249,
+      "replay_kl_loss": 0.0344,
+      "seconds": 10.93,
+      "gnorm": 0.074
+    },
+    {
+      "step": 61,
+      "k": 5,
+      "kl_loss": 0.0401,
+      "replay_kl_loss": 0.0461,
+      "seconds": 13.23,
+      "gnorm": 0.123
+    },
+    {
+      "step": 62,
+      "k": 4,
+      "kl_loss": 0.0201,
+      "replay_kl_loss": 0.0348,
+      "seconds": 10.93,
+      "gnorm": 0.092
+    },
+    {
+      "step": 63,
+      "k": 3,
+      "kl_loss": 0.0234,
+      "replay_kl_loss": 0.0356,
+      "seconds": 8.68,
+      "gnorm": 0.185
+    },
+    {
+      "step": 64,
+      "k": 5,
+      "kl_loss": 0.0284,
+      "replay_kl_loss": 0.0449,
+      "seconds": 13.19,
+      "gnorm": 0.32
+    },
+    {
+      "step": 65,
+      "k": 4,
+      "kl_loss": 0.0414,
+      "replay_kl_loss": 0.0254,
+      "seconds": 10.91,
+      "gnorm": 0.214
+    },
+    {
+      "step": 66,
+      "k": 5,
+      "kl_loss": 0.0235,
+      "replay_kl_loss": 0.0443,
+      "seconds": 13.22,
+      "gnorm": 0.211
+    },
+    {
+      "step": 67,
+      "k": 4,
+      "kl_loss": 0.0384,
+      "replay_kl_loss": 0.0242,
+      "seconds": 10.94,
+      "gnorm": 0.108
+    },
+    {
+      "step": 68,
+      "k": 3,
+      "kl_loss": 0.0309,
+      "replay_kl_loss": 0.0302,
+      "seconds": 8.65,
+      "gnorm": 0.105
+    },
+    {
+      "step": 69,
+      "k": 5,
+      "kl_loss": 0.026,
+      "replay_kl_loss": 0.0436,
+      "seconds": 13.19,
+      "gnorm": 0.151
+    },
+    {
+      "step": 70,
+      "k": 4,
+      "kl_loss": 0.0351,
+      "replay_kl_loss": 0.0222,
+      "seconds": 10.89,
+      "gnorm": 0.184
+    },
+    {
+      "step": 71,
+      "k": 5,
+      "kl_loss": 0.0515,
+      "replay_kl_loss": 0.0339,
+      "seconds": 13.18,
+      "gnorm": 0.239
+    },
+    {
+      "step": 72,
+      "k": 4,
+      "kl_loss": 0.0354,
+      "replay_kl_loss": 0.02,
+      "seconds": 10.93,
+      "gnorm": 0.124
+    },
+    {
+      "step": 73,
+      "k": 3,
+      "kl_loss": 0.0486,
+      "replay_kl_loss": 0.0273,
+      "seconds": 8.7,
+      "gnorm": 0.267
+    },
+    {
+      "step": 74,
+      "k": 5,
+      "kl_loss": 0.0291,
+      "replay_kl_loss": 0.0326,
+      "seconds": 13.23,
+      "gnorm": 0.086
+    },
+    {
+      "step": 75,
+      "k": 4,
+      "kl_loss": 0.0383,
+      "replay_kl_loss": 0.0217,
+      "seconds": 10.95,
+      "gnorm": 0.166
+    },
+    {
+      "step": 76,
+      "k": 5,
+      "kl_loss": 0.0363,
+      "replay_kl_loss": 0.0387,
+      "seconds": 13.24,
+      "gnorm": 0.184
+    },
+    {
+      "step": 77,
+      "k": 4,
+      "kl_loss": 0.0259,
+      "replay_kl_loss": 0.0241,
+      "seconds": 10.96,
+      "gnorm": 0.074
+    },
+    {
+      "step": 78,
+      "k": 3,
+      "kl_loss": 0.0277,
+      "replay_kl_loss": 0.0318,
+      "seconds": 8.66,
+      "gnorm": 0.078
+    },
+    {
+      "step": 79,
+      "k": 5,
+      "kl_loss": 0.0421,
+      "replay_kl_loss": 0.0319,
+      "seconds": 13.2,
+      "gnorm": 0.114
+    },
+    {
+      "step": 80,
+      "k": 4,
+      "kl_loss": 0.0224,
+      "replay_kl_loss": 0.0202,
+      "seconds": 10.95,
+      "gnorm": 0.067
+    },
+    {
+      "step": 81,
+      "k": 5,
+      "kl_loss": 0.0197,
+      "replay_kl_loss": 0.0286,
+      "seconds": 13.19,
+      "gnorm": 0.061
+    },
+    {
+      "step": 82,
+      "k": 4,
+      "kl_loss": 0.0425,
+      "replay_kl_loss": 0.0163,
+      "seconds": 10.94,
+      "gnorm": 0.118
+    },
+    {
+      "step": 83,
+      "k": 3,
+      "kl_loss": 0.0203,
+      "replay_kl_loss": 0.0248,
+      "seconds": 8.69,
+      "gnorm": 0.061
+    },
+    {
+      "step": 84,
+      "k": 5,
+      "kl_loss": 0.0354,
+      "replay_kl_loss": 0.031,
+      "seconds": 13.23,
+      "gnorm": 0.076
+    },
+    {
+      "step": 85,
+      "k": 4,
+      "kl_loss": 0.0248,
+      "replay_kl_loss": 0.0159,
+      "seconds": 10.91,
+      "gnorm": 0.066
+    },
+    {
+      "step": 86,
+      "k": 5,
+      "kl_loss": 0.0119,
+      "replay_kl_loss": 0.0228,
+      "seconds": 13.18,
+      "gnorm": 0.079
+    },
+    {
+      "step": 87,
+      "k": 4,
+      "kl_loss": 0.0166,
+      "replay_kl_loss": 0.0166,
+      "seconds": 10.94,
+      "gnorm": 0.052
+    },
+    {
+      "step": 88,
+      "k": 3,
+      "kl_loss": 0.0333,
+      "replay_kl_loss": 0.0268,
+      "seconds": 8.65,
+      "gnorm": 0.083
+    },
+    {
+      "step": 89,
+      "k": 5,
+      "kl_loss": 0.0228,
+      "replay_kl_loss": 0.0251,
+      "seconds": 13.24,
+      "gnorm": 0.2
+    },
+    {
+      "step": 90,
+      "k": 4,
+      "kl_loss": 0.0214,
+      "replay_kl_loss": 0.0172,
+      "seconds": 10.98,
+      "gnorm": 0.066
+    },
+    {
+      "step": 91,
+      "k": 5,
+      "kl_loss": 0.0212,
+      "replay_kl_loss": 0.0239,
+      "seconds": 13.24,
+      "gnorm": 0.108
+    },
+    {
+      "step": 92,
+      "k": 4,
+      "kl_loss": 0.0222,
+      "replay_kl_loss": 0.016,
+      "seconds": 10.96,
+      "gnorm": 0.141
+    },
+    {
+      "step": 93,
+      "k": 3,
+      "kl_loss": 0.0282,
+      "replay_kl_loss": 0.0262,
+      "seconds": 8.64,
+      "gnorm": 0.07
+    },
+    {
+      "step": 94,
+      "k": 5,
+      "kl_loss": 0.023,
+      "replay_kl_loss": 0.0204,
+      "seconds": 13.2,
+      "gnorm": 0.063
+    },
+    {
+      "step": 95,
+      "k": 4,
+      "kl_loss": 0.0226,
+      "replay_kl_loss": 0.0136,
+      "seconds": 10.93,
+      "gnorm": 0.177
+    },
+    {
+      "step": 96,
+      "k": 5,
+      "kl_loss": 0.0223,
+      "replay_kl_loss": 0.0232,
+      "seconds": 13.22,
+      "gnorm": 0.069
+    },
+    {
+      "step": 97,
+      "k": 4,
+      "kl_loss": 0.0167,
+      "replay_kl_loss": 0.0158,
+      "seconds": 10.96,
+      "gnorm": 0.061
+    },
+    {
+      "step": 98,
+      "k": 3,
+      "kl_loss": 0.0245,
+      "replay_kl_loss": 0.0227,
+      "seconds": 8.66,
+      "gnorm": 0.072
+    },
+    {
+      "step": 99,
+      "k": 5,
+      "kl_loss": 0.0222,
+      "replay_kl_loss": 0.0213,
+      "seconds": 13.21,
+      "gnorm": 0.084
+    },
+    {
+      "step": 100,
+      "k": 4,
+      "kl_loss": 0.0192,
+      "replay_kl_loss": 0.0112,
+      "seconds": 10.96,
+      "gnorm": 0.053
+    },
+    {
+      "step": 101,
+      "k": 5,
+      "kl_loss": 0.0172,
+      "replay_kl_loss": 0.0183,
+      "seconds": 13.24,
+      "gnorm": 0.043
+    },
+    {
+      "step": 102,
+      "k": 4,
+      "kl_loss": 0.0189,
+      "replay_kl_loss": 0.0128,
+      "seconds": 10.97,
+      "gnorm": 0.051
+    },
+    {
+      "step": 103,
+      "k": 3,
+      "kl_loss": 0.0231,
+      "replay_kl_loss": 0.0203,
+      "seconds": 8.68,
+      "gnorm": 0.05
+    },
+    {
+      "step": 104,
+      "k": 5,
+      "kl_loss": 0.0261,
+      "replay_kl_loss": 0.0203,
+      "seconds": 13.26,
+      "gnorm": 0.165
+    },
+    {
+      "step": 105,
+      "k": 4,
+      "kl_loss": 0.0243,
+      "replay_kl_loss": 0.0124,
+      "seconds": 10.93,
+      "gnorm": 0.088
+    },
+    {
+      "step": 106,
+      "k": 5,
+      "kl_loss": 0.0203,
+      "replay_kl_loss": 0.0173,
+      "seconds": 13.24,
+      "gnorm": 0.383
+    },
+    {
+      "step": 107,
+      "k": 4,
+      "kl_loss": 0.0117,
+      "replay_kl_loss": 0.0119,
+      "seconds": 10.95,
+      "gnorm": 0.086
+    },
+    {
+      "step": 108,
+      "k": 3,
+      "kl_loss": 0.0144,
+      "replay_kl_loss": 0.0205,
+      "seconds": 8.65,
+      "gnorm": 0.06
+    },
+    {
+      "step": 109,
+      "k": 6,
+      "kl_loss": 0.0202,
+      "replay_kl_loss": 0.0351,
+      "seconds": 39.06,
+      "gnorm": 0.093
+    },
+    {
+      "step": 110,
+      "k": 5,
+      "kl_loss": 0.0164,
+      "replay_kl_loss": 0.0187,
+      "seconds": 13.2,
+      "gnorm": 0.072
+    },
+    {
+      "step": 111,
+      "k": 4,
+      "kl_loss": 0.012,
+      "replay_kl_loss": 0.0107,
+      "seconds": 11.02,
+      "gnorm": 0.043
+    },
+    {
+      "step": 112,
+      "k": 3,
+      "kl_loss": 0.0272,
+      "replay_kl_loss": 0.0209,
+      "seconds": 8.65,
+      "gnorm": 0.164
+    },
+    {
+      "step": 113,
+      "k": 6,
+      "kl_loss": 0.0217,
+      "replay_kl_loss": 0.0301,
+      "seconds": 15.56,
+      "gnorm": 0.169
+    },
+    {
+      "step": 114,
+      "k": 5,
+      "kl_loss": 0.0159,
+      "replay_kl_loss": 0.0178,
+      "seconds": 13.24,
+      "gnorm": 0.069
+    },
+    {
+      "step": 115,
+      "k": 6,
+      "kl_loss": 0.0178,
+      "replay_kl_loss": 0.0307,
+      "seconds": 15.56,
+      "gnorm": 0.058
+    },
+    {
+      "step": 116,
+      "k": 5,
+      "kl_loss": 0.0138,
+      "replay_kl_loss": 0.0187,
+      "seconds": 13.4,
+      "gnorm": 0.063
+    },
+    {
+      "step": 117,
+      "k": 4,
+      "kl_loss": 0.0096,
+      "replay_kl_loss": 0.011,
+      "seconds": 11.01,
+      "gnorm": 0.034
+    },
+    {
+      "step": 118,
+      "k": 3,
+      "kl_loss": 0.0126,
+      "replay_kl_loss": 0.021,
+      "seconds": 8.68,
+      "gnorm": 0.032
+    },
+    {
+      "step": 119,
+      "k": 6,
+      "kl_loss": 0.0215,
+      "replay_kl_loss": 0.0249,
+      "seconds": 15.54,
+      "gnorm": 0.103
+    },
+    {
+      "step": 120,
+      "k": 5,
+      "kl_loss": 0.0145,
+      "replay_kl_loss": 0.0137,
+      "seconds": 13.15,
+      "gnorm": 0.05
+    },
+    {
+      "step": 121,
+      "k": 6,
+      "kl_loss": 0.0129,
+      "replay_kl_loss": 0.0229,
+      "seconds": 15.53,
+      "gnorm": 0.132
+    },
+    {
+      "step": 122,
+      "k": 5,
+      "kl_loss": 0.012,
+      "replay_kl_loss": 0.0149,
+      "seconds": 13.23,
+      "gnorm": 0.189
+    },
+    {
+      "step": 123,
+      "k": 4,
+      "kl_loss": 0.0137,
+      "replay_kl_loss": 0.0142,
+      "seconds": 10.98,
+      "gnorm": 0.081
+    },
+    {
+      "step": 124,
+      "k": 3,
+      "kl_loss": 0.0144,
+      "replay_kl_loss": 0.0193,
+      "seconds": 8.65,
+      "gnorm": 0.036
+    },
+    {
+      "step": 125,
+      "k": 6,
+      "kl_loss": 0.0225,
+      "replay_kl_loss": 0.0219,
+      "seconds": 15.46,
+      "gnorm": 0.087
+    },
+    {
+      "step": 126,
+      "k": 5,
+      "kl_loss": 0.0126,
+      "replay_kl_loss": 0.0137,
+      "seconds": 13.24,
+      "gnorm": 0.035
+    },
+    {
+      "step": 127,
+      "k": 6,
+      "kl_loss": 0.0183,
+      "replay_kl_loss": 0.0183,
+      "seconds": 15.52,
+      "gnorm": 0.097
+    },
+    {
+      "step": 128,
+      "k": 5,
+      "kl_loss": 0.0233,
+      "replay_kl_loss": 0.0112,
+      "seconds": 13.29,
+      "gnorm": 0.063
+    },
+    {
+      "step": 129,
+      "k": 4,
+      "kl_loss": 0.0207,
+      "replay_kl_loss": 0.011,
+      "seconds": 10.98,
+      "gnorm": 0.206
+    },
+    {
+      "step": 130,
+      "k": 3,
+      "kl_loss": 0.0193,
+      "replay_kl_loss": 0.018,
+      "seconds": 8.64,
+      "gnorm": 0.051
+    },
+    {
+      "step": 131,
+      "k": 6,
+      "kl_loss": 0.0174,
+      "replay_kl_loss": 0.0192,
+      "seconds": 15.46,
+      "gnorm": 0.087
+    },
+    {
+      "step": 132,
+      "k": 5,
+      "kl_loss": 0.0162,
+      "replay_kl_loss": 0.0125,
+      "seconds": 13.22,
+      "gnorm": 0.05
+    },
+    {
+      "step": 133,
+      "k": 6,
+      "kl_loss": 0.0167,
+      "replay_kl_loss": 0.0187,
+      "seconds": 15.56,
+      "gnorm": 0.095
+    },
+    {
+      "step": 134,
+      "k": 5,
+      "kl_loss": 0.0108,
+      "replay_kl_loss": 0.0108,
+      "seconds": 13.21,
+      "gnorm": 0.038
+    },
+    {
+      "step": 135,
+      "k": 4,
+      "kl_loss": 0.0123,
+      "replay_kl_loss": 0.0121,
+      "seconds": 10.91,
+      "gnorm": 0.095
+    },
+    {
+      "step": 136,
+      "k": 3,
+      "kl_loss": 0.0185,
+      "replay_kl_loss": 0.0184,
+      "seconds": 8.63,
+      "gnorm": 0.047
+    },
+    {
+      "step": 137,
+      "k": 6,
+      "kl_loss": 0.0147,
+      "replay_kl_loss": 0.0168,
+      "seconds": 15.48,
+      "gnorm": 0.215
+    },
+    {
+      "step": 138,
+      "k": 5,
+      "kl_loss": 0.0084,
+      "replay_kl_loss": 0.01,
+      "seconds": 13.22,
+      "gnorm": 0.05
+    },
+    {
+      "step": 139,
+      "k": 6,
+      "kl_loss": 0.0111,
+      "replay_kl_loss": 0.0171,
+      "seconds": 15.52,
+      "gnorm": 0.038
+    },
+    {
+      "step": 140,
+      "k": 5,
+      "kl_loss": 0.0079,
+      "replay_kl_loss": 0.0111,
+      "seconds": 13.22,
+      "gnorm": 0.097
+    },
+    {
+      "step": 141,
+      "k": 4,
+      "kl_loss": 0.0104,
+      "replay_kl_loss": 0.0112,
+      "seconds": 10.92,
+      "gnorm": 0.037
+    },
+    {
+      "step": 142,
+      "k": 3,
+      "kl_loss": 0.0078,
+      "replay_kl_loss": 0.018,
+      "seconds": 8.7,
+      "gnorm": 0.035
+    },
+    {
+      "step": 143,
+      "k": 6,
+      "kl_loss": 0.0078,
+      "replay_kl_loss": 0.0169,
+      "seconds": 15.47,
+      "gnorm": 0.112
+    },
+    {
+      "step": 144,
+      "k": 5,
+      "kl_loss": 0.0088,
+      "replay_kl_loss": 0.0091,
+      "seconds": 13.21,
+      "gnorm": 0.043
+    },
+    {
+      "step": 145,
+      "k": 6,
+      "kl_loss": 0.0119,
+      "replay_kl_loss": 0.0169,
+      "seconds": 15.47,
+      "gnorm": 0.056
+    },
+    {
+      "step": 146,
+      "k": 5,
+      "kl_loss": 0.006,
+      "replay_kl_loss": 0.01,
+      "seconds": 13.26,
+      "gnorm": 0.04
+    },
+    {
+      "step": 147,
+      "k": 4,
+      "kl_loss": 0.0109,
+      "replay_kl_loss": 0.0081,
+      "seconds": 10.93,
+      "gnorm": 0.03
+    },
+    {
+      "step": 148,
+      "k": 3,
+      "kl_loss": 0.007,
+      "replay_kl_loss": 0.0186,
+      "seconds": 8.68,
+      "gnorm": 0.03
+    },
+    {
+      "step": 149,
+      "k": 6,
+      "kl_loss": 0.0139,
+      "replay_kl_loss": 0.0146,
+      "seconds": 15.55,
+      "gnorm": 0.075
+    },
+    {
+      "step": 150,
+      "k": 5,
+      "kl_loss": 0.0095,
+      "replay_kl_loss": 0.0086,
+      "seconds": 13.23,
+      "gnorm": 0.056
+    },
+    {
+      "step": 151,
+      "k": 6,
+      "kl_loss": 0.0073,
+      "replay_kl_loss": 0.0159,
+      "seconds": 15.55,
+      "gnorm": 0.06
+    },
+    {
+      "step": 152,
+      "k": 5,
+      "kl_loss": 0.0106,
+      "replay_kl_loss": 0.0094,
+      "seconds": 13.19,
+      "gnorm": 0.039
+    },
+    {
+      "step": 153,
+      "k": 4,
+      "kl_loss": 0.0083,
+      "replay_kl_loss": 0.0104,
+      "seconds": 11.0,
+      "gnorm": 0.031
+    },
+    {
+      "step": 154,
+      "k": 3,
+      "kl_loss": 0.0135,
+      "replay_kl_loss": 0.0159,
+      "seconds": 8.7,
+      "gnorm": 0.046
+    },
+    {
+      "step": 155,
+      "k": 6,
+      "kl_loss": 0.0094,
+      "replay_kl_loss": 0.0141,
+      "seconds": 15.55,
+      "gnorm": 0.053
+    },
+    {
+      "step": 156,
+      "k": 5,
+      "kl_loss": 0.0065,
+      "replay_kl_loss": 0.0089,
+      "seconds": 13.24,
+      "gnorm": 0.067
+    },
+    {
+      "step": 157,
+      "k": 6,
+      "kl_loss": 0.0117,
+      "replay_kl_loss": 0.0124,
+      "seconds": 15.53,
+      "gnorm": 0.137
+    },
+    {
+      "step": 158,
+      "k": 5,
+      "kl_loss": 0.0128,
+      "replay_kl_loss": 0.0098,
+      "seconds": 13.2,
+      "gnorm": 0.044
+    },
+    {
+      "step": 159,
+      "k": 4,
+      "kl_loss": 0.0055,
+      "replay_kl_loss": 0.0102,
+      "seconds": 10.95,
+      "gnorm": 0.026
+    },
+    {
+      "step": 160,
+      "k": 3,
+      "kl_loss": 0.0061,
+      "replay_kl_loss": 0.0162,
+      "seconds": 8.68,
+      "gnorm": 0.03
+    },
+    {
+      "step": 161,
+      "k": 6,
+      "kl_loss": 0.0089,
+      "replay_kl_loss": 0.0132,
+      "seconds": 15.49,
+      "gnorm": 0.058
+    },
+    {
+      "step": 162,
+      "k": 5,
+      "kl_loss": 0.0076,
+      "replay_kl_loss": 0.0089,
+      "seconds": 13.28,
+      "gnorm": 0.088
+    },
+    {
+      "step": 163,
+      "k": 6,
+      "kl_loss": 0.0052,
+      "replay_kl_loss": 0.0135,
+      "seconds": 15.4,
+      "gnorm": 0.027
+    },
+    {
+      "step": 164,
+      "k": 5,
+      "kl_loss": 0.0043,
+      "replay_kl_loss": 0.0081,
+      "seconds": 13.19,
+      "gnorm": 0.027
+    },
+    {
+      "step": 165,
+      "k": 4,
+      "kl_loss": 0.0065,
+      "replay_kl_loss": 0.0099,
+      "seconds": 10.98,
+      "gnorm": 0.029
+    },
+    {
+      "step": 166,
+      "k": 3,
+      "kl_loss": 0.0075,
+      "replay_kl_loss": 0.019,
+      "seconds": 8.7,
+      "gnorm": 0.041
+    },
+    {
+      "step": 167,
+      "k": 6,
+      "kl_loss": 0.0109,
+      "replay_kl_loss": 0.0135,
+      "seconds": 15.51,
+      "gnorm": 0.985
+    },
+    {
+      "step": 168,
+      "k": 5,
+      "kl_loss": 0.0042,
+      "replay_kl_loss": 0.0083,
+      "seconds": 13.23,
+      "gnorm": 0.028
+    },
+    {
+      "step": 169,
+      "k": 6,
+      "kl_loss": 0.0055,
+      "replay_kl_loss": 0.0119,
+      "seconds": 15.46,
+      "gnorm": 0.031
+    },
+    {
+      "step": 170,
+      "k": 5,
+      "kl_loss": 0.0094,
+      "replay_kl_loss": 0.0075,
+      "seconds": 13.23,
+      "gnorm": 0.053
+    },
+    {
+      "step": 171,
+      "k": 4,
+      "kl_loss": 0.0061,
+      "replay_kl_loss": 0.009,
+      "seconds": 10.95,
+      "gnorm": 0.033
+    },
+    {
+      "step": 172,
+      "k": 3,
+      "kl_loss": 0.0079,
+      "replay_kl_loss": 0.0195,
+      "seconds": 8.64,
+      "gnorm": 0.031
+    },
+    {
+      "step": 173,
+      "k": 6,
+      "kl_loss": 0.0109,
+      "replay_kl_loss": 0.014,
+      "seconds": 15.44,
+      "gnorm": 0.048
+    },
+    {
+      "step": 174,
+      "k": 5,
+      "kl_loss": 0.0075,
+      "replay_kl_loss": 0.0078,
+      "seconds": 13.24,
+      "gnorm": 0.069
+    },
+    {
+      "step": 175,
+      "k": 6,
+      "kl_loss": 0.0102,
+      "replay_kl_loss": 0.0109,
+      "seconds": 15.52,
+      "gnorm": 0.047
+    },
+    {
+      "step": 176,
+      "k": 5,
+      "kl_loss": 0.0082,
+      "replay_kl_loss": 0.007,
+      "seconds": 13.12,
+      "gnorm": 0.033
+    },
+    {
+      "step": 177,
+      "k": 4,
+      "kl_loss": 0.0071,
+      "replay_kl_loss": 0.0092,
+      "seconds": 10.85,
+      "gnorm": 0.041
+    },
+    {
+      "step": 178,
+      "k": 3,
+      "kl_loss": 0.0092,
+      "replay_kl_loss": 0.0154,
+      "seconds": 8.68,
+      "gnorm": 0.029
+    },
+    {
+      "step": 179,
+      "k": 6,
+      "kl_loss": 0.0057,
+      "replay_kl_loss": 0.0127,
+      "seconds": 15.56,
+      "gnorm": 0.057
+    },
+    {
+      "step": 180,
+      "k": 5,
+      "kl_loss": 0.0063,
+      "replay_kl_loss": 0.0077,
+      "seconds": 13.28,
+      "gnorm": 0.05
+    }
+  ],
+  "eval": {
+    "coding": [
+      {
+        "suite": "bcb",
+        "passes": 3,
+        "effort": "none",
+        "n": 40,
+        "passed": 24,
+        "pass1": 0.6,
+        "mean_toks": 179.7,
+        "sec_per_q": 7.611,
+        "samples": [
+          "```python\nimport collections\nimport random\nimport string\ndef task_func(length=100):\n    if length < 0:\n        raise ValueError(\"length cannot be negative\")\n    chars = string.ascii_letters\n    s = ''.join(random.choice(chars) for _ in range(length))\n    retur",
+          "```python\nimport random\nimport statistics\ndef task_func(LETTERS):\n    d = {}\n    for letter in LETTERS:\n        values = [random.randint(1, 100) for _ in range(random.randint(1, 10))]\n        d[letter] = values\n    return dict(sorted(d.items(), key=lambda item"
+        ]
+      },
+      {
+        "suite": "bcb",
+        "passes": 5,
+        "effort": "none",
+        "n": 40,
+        "passed": 24,
+        "pass1": 0.6,
+        "mean_toks": 180.8,
+        "sec_per_q": 11.289,
+        "samples": [
+          "```python\nimport collections\nimport random\nimport string\ndef task_func(length=100):\n    if length < 0:\n        raise ValueError(\"length cannot be negative\")\n    chars = string.ascii_letters\n    s = ''.join(random.choice(chars) for _ in range(length))\n    retur",
+          "```python\nimport random\nimport statistics\ndef task_func(LETTERS):\n    d = {letter: [random.randint(1, 100) for _ in range(random.randint(1, 10))] for letter in LETTERS}\n    return dict(sorted(d.items(), key=lambda item: statistics.mean(item[1]), reverse=True))"
+        ]
+      },
+      {
+        "suite": "bcb",
+        "passes": 6,
+        "effort": "none",
+        "n": 40,
+        "passed": 22,
+        "pass1": 0.55,
+        "mean_toks": 180.1,
+        "sec_per_q": 15.595,
+        "samples": [
+          "```python\nimport collections\nimport random\nimport string\ndef task_func(length=100):\n    if length < 0:\n        raise ValueError(\"length cannot be negative\")\n    chars = string.ascii_letters\n    s = ''.join(random.choice(chars) for _ in range(length))\n    retur",
+          "```python\nimport random\nimport statistics\ndef task_func(LETTERS):\n    d = {}\n    for letter in LETTERS:\n        values = [random.randint(1, 100) for _ in range(random.randint(1, 10))]\n        d[letter] = values\n    return dict(sorted(d.items(), key=lambda item"
+        ]
+      },
+      {
+        "suite": "taco",
+        "passes": 3,
+        "effort": "none",
+        "n": 40,
+        "passed": 9,
+        "pass1": 0.225,
+        "mean_toks": 258.9,
+        "sec_per_q": 7.547,
+        "samples": [
+          "```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = list(map(int, data[1:1 + n]))\n    ans = 0\n    for i, x in enumerate(m, 1):\n        ans += i - 1 - x\n    print(ans)\n\nif __name__ =",
+          "```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = int(data[1])\n    names = data[2:2 + n]\n    idx = {name: i for i, name in enumerate(names)}\n    adj = [set() for _ in range(n)]\n  "
+        ]
+      },
+      {
+        "suite": "taco",
+        "passes": 5,
+        "effort": "none",
+        "n": 40,
+        "passed": 8,
+        "pass1": 0.2,
+        "mean_toks": 285.4,
+        "sec_per_q": 12.485,
+        "samples": [
+          "```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = list(map(int, data[1:1 + n]))\n    ans = 0\n    for i, x in enumerate(m, 1):\n        ans += max(0, i - 1 - x)\n    print(ans)\n\nif __",
+          "```python\nimport sys\nfrom itertools import combinations\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = int(data[1])\n    names = data[2:2 + n]\n    bad = set()\n    idx = 2 + n\n    for _ in range(m):\n"
+        ]
+      },
+      {
+        "suite": "taco",
+        "passes": 6,
+        "effort": "none",
+        "n": 40,
+        "passed": 8,
+        "pass1": 0.2,
+        "mean_toks": 297.2,
+        "sec_per_q": 15.453,
+        "samples": [
+          "```python\nimport sys\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = list(map(int, data[1:1 + n]))\n    ans = 0\n    for i, x in enumerate(m, 1):\n        ans += i - 1 - x\n    print(ans)\n\nif __name__ =",
+          "```python\nimport sys\nfrom itertools import combinations\n\ndef main():\n    data = sys.stdin.read().split()\n    if not data:\n        return\n    n = int(data[0])\n    m = int(data[1])\n    names = data[2:2 + n]\n    bad = set()\n    idx = 2 + n\n    for _ in range(m):\n"
+        ]
+      }
+    ],
+    "tool_calling": [
+      {
+        "bench": "nemotron_agentic_v4",
+        "passes": 3,
+        "effort": "none",
+        "n": 40,
+        "parsed": 0.975,
+        "name_acc": 0.725,
+        "keys_acc": 0.5,
+        "exact_acc": 0.325,
+        "mean_toks": 65.4,
+        "sec_per_turn": 5.659,
+        "samples": [
+          {
+            "gold": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {
+                  "sync": "true"
+                }
+              }
+            ],
+            "pred": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 35,
+            "raw": "list_zapier_NLA_actions<|content_invoke_tool_json|>{\"name\":\"list_zapier_NLA_actions\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "random_ten_joke",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_quote",
+                "args": {
+                  "lang_code": "es"
+                }
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 0,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 79,
+            "raw": "random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_quote<|content_invoke_tool_json|>{\"name\":\"rando"
+          },
+          {
+            "gold": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 1,
+              "exact_ok": 1
+            },
+            "toks": 23,
+            "raw": "get_ip<|content_invoke_tool_json|>{\"name\":\"get_ip\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "bench": "nemotron_agentic_v4",
+        "passes": 4,
+        "effort": "none",
+        "n": 40,
+        "parsed": 0.975,
+        "name_acc": 0.75,
+        "keys_acc": 0.525,
+        "exact_acc": 0.35,
+        "mean_toks": 64.3,
+        "sec_per_turn": 7.069,
+        "samples": [
+          {
+            "gold": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {
+                  "sync": "true"
+                }
+              }
+            ],
+            "pred": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 35,
+            "raw": "list_zapier_NLA_actions<|content_invoke_tool_json|>{\"name\":\"list_zapier_NLA_actions\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "random_ten_joke",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_quote",
+                "args": {
+                  "lang_code": "es"
+                }
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 0,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 79,
+            "raw": "random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_quote<|content_invoke_tool_json|>{\"name\":\"rando"
+          },
+          {
+            "gold": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 1,
+              "exact_ok": 1
+            },
+            "toks": 23,
+            "raw": "get_ip<|content_invoke_tool_json|>{\"name\":\"get_ip\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "bench": "nemotron_agentic_v4",
+        "passes": 5,
+        "effort": "none",
+        "n": 40,
+        "parsed": 0.975,
+        "name_acc": 0.775,
+        "keys_acc": 0.575,
+        "exact_acc": 0.375,
+        "mean_toks": 61.2,
+        "sec_per_turn": 7.998,
+        "samples": [
+          {
+            "gold": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {
+                  "sync": "true"
+                }
+              }
+            ],
+            "pred": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 35,
+            "raw": "list_zapier_NLA_actions<|content_invoke_tool_json|>{\"name\":\"list_zapier_NLA_actions\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "random_ten_joke",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_joke",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 0,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 46,
+            "raw": "random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 1,
+              "exact_ok": 1
+            },
+            "toks": 23,
+            "raw": "get_ip<|content_invoke_tool_json|>{\"name\":\"get_ip\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      },
+      {
+        "bench": "nemotron_agentic_v4",
+        "passes": 6,
+        "effort": "none",
+        "n": 40,
+        "parsed": 0.975,
+        "name_acc": 0.75,
+        "keys_acc": 0.55,
+        "exact_acc": 0.4,
+        "mean_toks": 62.5,
+        "sec_per_turn": 10.259,
+        "samples": [
+          {
+            "gold": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {
+                  "sync": "true"
+                }
+              }
+            ],
+            "pred": [
+              {
+                "name": "list_zapier_NLA_actions",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 35,
+            "raw": "list_zapier_NLA_actions<|content_invoke_tool_json|>{\"name\":\"list_zapier_NLA_actions\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "random_ten_joke",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "random_joke",
+                "args": {}
+              },
+              {
+                "name": "random_joke",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 0,
+              "keys_ok": 0,
+              "exact_ok": 0
+            },
+            "toks": 46,
+            "raw": "random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|message_model|>random_joke<|content_invoke_tool_json|>{\"name\":\"random_joke\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          },
+          {
+            "gold": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "pred": [
+              {
+                "name": "get_ip",
+                "args": {}
+              }
+            ],
+            "sc": {
+              "parsed": 1,
+              "name_ok": 1,
+              "keys_ok": 1,
+              "exact_ok": 1
+            },
+            "toks": 23,
+            "raw": "get_ip<|content_invoke_tool_json|>{\"name\":\"get_ip\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+          }
+        ]
+      }
+    ],
+    "procedural_ood": [
+      {
+        "num_passes": 1,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.05,
+        "task_acc": {
+          "graph_path": 0.133,
+          "logic_sat": 0.033,
+          "mod_chain": 0.0,
+          "state_trace": 0.033
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.3,
+          "graph_path_d5": 0.1,
+          "graph_path_d7": 0.0,
+          "logic_sat_d4": 0.1,
+          "logic_sat_d5": 0.0,
+          "logic_sat_d6": 0.0,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.0,
+          "state_trace_d10": 0.0,
+          "state_trace_d4": 0.1,
+          "state_trace_d7": 0.0
+        },
+        "mean_out_tokens": 13.3,
+        "elapsed_s": 6.3,
+        "sec_per_q": 0.053,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "20",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 20<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "22",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 22<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "21",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 21<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "22",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 22<|end_message|>"
+          }
+        ]
+      },
+      {
+        "num_passes": 2,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.175,
+        "task_acc": {
+          "graph_path": 0.133,
+          "logic_sat": 0.4,
+          "mod_chain": 0.0,
+          "state_trace": 0.167
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.2,
+          "graph_path_d5": 0.1,
+          "graph_path_d7": 0.1,
+          "logic_sat_d4": 0.6,
+          "logic_sat_d5": 0.4,
+          "logic_sat_d6": 0.2,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.0,
+          "state_trace_d10": 0.1,
+          "state_trace_d4": 0.3,
+          "state_trace_d7": 0.1
+        },
+        "mean_out_tokens": 6.8,
+        "elapsed_s": 4.7,
+        "sec_per_q": 0.039,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "20",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 20<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "33",
+            "ok": 1,
+            "toks": 5,
+            "raw": "ANSWER: 33<|end_message|>"
+          }
+        ]
+      },
+      {
+        "num_passes": 3,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.275,
+        "task_acc": {
+          "graph_path": 0.533,
+          "logic_sat": 0.367,
+          "mod_chain": 0.0,
+          "state_trace": 0.2
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.7,
+          "graph_path_d5": 0.5,
+          "graph_path_d7": 0.4,
+          "logic_sat_d4": 0.6,
+          "logic_sat_d5": 0.4,
+          "logic_sat_d6": 0.1,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.0,
+          "state_trace_d10": 0.1,
+          "state_trace_d4": 0.3,
+          "state_trace_d7": 0.2
+        },
+        "mean_out_tokens": 6.8,
+        "elapsed_s": 6.6,
+        "sec_per_q": 0.055,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "9",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 9<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "27",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 27<|end_message|>"
+          }
+        ]
+      },
+      {
+        "num_passes": 4,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.3083,
+        "task_acc": {
+          "graph_path": 0.633,
+          "logic_sat": 0.433,
+          "mod_chain": 0.033,
+          "state_trace": 0.133
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.8,
+          "graph_path_d5": 0.5,
+          "graph_path_d7": 0.6,
+          "logic_sat_d4": 0.7,
+          "logic_sat_d5": 0.4,
+          "logic_sat_d6": 0.2,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.1,
+          "state_trace_d10": 0.1,
+          "state_trace_d4": 0.2,
+          "state_trace_d7": 0.1
+        },
+        "mean_out_tokens": 6.8,
+        "elapsed_s": 8.4,
+        "sec_per_q": 0.07,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "9",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 9<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "27",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 27<|end_message|>"
+          }
+        ]
+      },
+      {
+        "num_passes": 5,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.3167,
+        "task_acc": {
+          "graph_path": 0.7,
+          "logic_sat": 0.4,
+          "mod_chain": 0.033,
+          "state_trace": 0.133
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.9,
+          "graph_path_d5": 0.5,
+          "graph_path_d7": 0.7,
+          "logic_sat_d4": 0.6,
+          "logic_sat_d5": 0.4,
+          "logic_sat_d6": 0.2,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.1,
+          "state_trace_d10": 0.1,
+          "state_trace_d4": 0.2,
+          "state_trace_d7": 0.1
+        },
+        "mean_out_tokens": 6.8,
+        "elapsed_s": 10.2,
+        "sec_per_q": 0.085,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "9",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 9<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "27",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 27<|end_message|>"
+          }
+        ]
+      },
+      {
+        "num_passes": 6,
+        "reasoning_effort": "none",
+        "n": 120,
+        "acc": 0.2583,
+        "task_acc": {
+          "graph_path": 0.533,
+          "logic_sat": 0.333,
+          "mod_chain": 0.033,
+          "state_trace": 0.133
+        },
+        "depth_acc": {
+          "graph_path_d3": 0.7,
+          "graph_path_d5": 0.3,
+          "graph_path_d7": 0.6,
+          "logic_sat_d4": 0.5,
+          "logic_sat_d5": 0.4,
+          "logic_sat_d6": 0.1,
+          "mod_chain_d10": 0.0,
+          "mod_chain_d4": 0.0,
+          "mod_chain_d7": 0.1,
+          "state_trace_d10": 0.1,
+          "state_trace_d4": 0.2,
+          "state_trace_d7": 0.1
+        },
+        "mean_out_tokens": 6.8,
+        "elapsed_s": 12.2,
+        "sec_per_q": 0.102,
+        "samples": [
+          {
+            "id": "state_00_d4",
+            "gold": "30",
+            "pred": "9",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 9<|end_message|>"
+          },
+          {
+            "id": "state_01_d7",
+            "gold": "61",
+            "pred": "46",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 46<|end_message|>"
+          },
+          {
+            "id": "state_02_d10",
+            "gold": "41",
+            "pred": "58",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 58<|end_message|>"
+          },
+          {
+            "id": "state_03_d4",
+            "gold": "33",
+            "pred": "27",
+            "ok": 0,
+            "toks": 5,
+            "raw": "ANSWER: 27<|end_message|>"
+          }
+        ]
+      }
+    ],
+    "halting_gate": {
+      "val_acc": 0.9089,
+      "agree_by_k": {
+        "2": 0.6276,
+        "3": 0.8292,
+        "4": 0.8724,
+        "5": 0.9391
+      },
+      "pareto": [
+        {
+          "gate_thresh": 0.6,
+          "avg_passes": 2.56,
+          "p6_token_match": 0.9427,
+          "compute_saved_vs_p6": 0.573
+        },
+        {
+          "gate_thresh": 0.75,
+          "avg_passes": 2.67,
+          "p6_token_match": 0.9688,
+          "compute_saved_vs_p6": 0.555
+        },
+        {
+          "gate_thresh": 0.85,
+          "avg_passes": 2.81,
+          "p6_token_match": 0.987,
+          "compute_saved_vs_p6": 0.531
+        },
+        {
+          "gate_thresh": 0.9,
+          "avg_passes": 2.91,
+          "p6_token_match": 0.9922,
+          "compute_saved_vs_p6": 0.515
+        },
+        {
+          "gate_thresh": 0.95,
+          "avg_passes": 3.1,
+          "p6_token_match": 0.9974,
+          "compute_saved_vs_p6": 0.484
+        },
+        {
+          "gate_thresh": 0.99,
+          "avg_passes": 3.61,
+          "p6_token_match": 1.0,
+          "compute_saved_vs_p6": 0.398
+        }
+      ],
+      "gate_path": "/outputs/reports/halting_gate_v2.pt"
+    },
+    "real_reasoning": [
+      {
+        "bench": "math500_livebench",
+        "passes": 3,
+        "effort": "none",
+        "math500_acc": 0.3611,
+        "livebench_acc": 0.2083,
+        "overall_acc": 0.3,
+        "mean_toks": 13.8,
+        "sec_per_q": 0.445
+      },
+      {
+        "bench": "math500_livebench",
+        "passes": 5,
+        "effort": "none",
+        "math500_acc": 0.3611,
+        "livebench_acc": 0.0417,
+        "overall_acc": 0.2333,
+        "mean_toks": 117.6,
+        "sec_per_q": 3.714
+      },
+      {
+        "bench": "math500_livebench",
+        "passes": 6,
+        "effort": "none",
+        "math500_acc": 0.3333,
+        "livebench_acc": 0.0417,
+        "overall_acc": 0.2167,
+        "mean_toks": 117.2,
+        "sec_per_q": 4.385
+      }
+    ],
+    "fluency": {
+      "passes_3": "The sky appears blue during the day because sunlight scatters off air molecules, with shorter blue wavelengths scattering more effectively than longer red wavelengths. This process, known as Rayleigh scattering, directs blue light in all directions, making the sky appear blue to our eyes.",
+      "passes_6": "The sky appears blue during the day because sunlight is scattered by tiny air molecules in the atmosphere, a process called Rayleigh scattering. This scattering is most effective at shorter wavelengths, such as blue, which is why the sky looks blue to our eyes."
+    }
+  }
+}
